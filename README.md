@@ -1,0 +1,242 @@
+# OpenMPPS - The python Vehicle ECU Programming Framework
+
+A framework that lets you use and build upon your existing MPPS tool.
+
+- Use your existing MPPS cable to access CAN and K-Line networks
+- Use your existing MPPS ECU Read/Write drivers
+- Provides a python API for new ECU Read/Write drivers
+- Add new OBD cables to the framework
+- Share your ECU binaries for others to use (at their own risk)
+- CAN/KLine tracing and decoding
+- Supports UDS, ISTO-TP, VW TP 2.0 and KWP2000
+- File checksums
+- Supports V18 and V22 style MPPS cables
+
+### Disclaimer
+
+This software could erase or otherwise corrupt your vehicle ECU's software.
+The author and wider community bears no liability for any damage caused.
+Tuning your vehicle my also breach laws in your country.
+Use at your own risk.
+
+### TODO
+
+- Read/Clear DTCs
+- Decodes using OpenDBC data format definitions
+- Automatically Scan and Characterise new ECUs
+- Port all ECU routines to python
+- Extract the Cable bootloader code
+- Create and save new DBCs to OpenDBC
+- Read DIDs
+- I/O Control
+- Data Graphing
+
+## Requirements
+
+- An MPPS license and cable (V18-style cable recommended)
+- Windows
+- [python 32-bit >=3.10](https://www.python.org/downloads/)
+- upx: `winget install -e --id UPX.UPX`
+- [git](https://git-scm.com/install/windows)
+- [zig](https://ziglang.org) (only for compiling a new cable dll)
+
+## Installation
+
+1. Install the requirements above
+2. `git clone https://github.com/racitup/openmpps.git`
+3. From an Administrator command prompt: `cd openmpps`
+4. `Install.bat` - moves the clone to Program Files and installs a desktop shortcut
+5. `Setup.bat` - to unpack existing MPPS installation DLLs into openmpps
+
+## ECU Support
+
+### OpenMPPS Python
+
+None yet
+
+### MPPS V18 DLLs
+
+| Driver Name | ECU (Make & Model) | Connection | Make |
+|---|---|---|---|
+| A001 | Bosch EDC15, Bosch EDC15C, Bosch EDC15VM+ | KLine | Audi, Ford, Seat, Skoda, Volkswagen, Volkswagen Marine |
+| A002 | Bosch EDC16U1, Bosch EDC16U34, Bosch EDC16U31, Bosch EDC16U31-3.1 | CAN, KLine | Audi, Seat, Skoda, Volkswagen |
+| A003 | Bosch EDC16CP, Bosch EDC16U34, Bosch EDC16U31 | CAN, KLine | Audi, Volkswagen |
+| A004 | Bosch ME7.1, Bosch ME7.5 | KLine | Audi, Seat, Skoda, Volkswagen |
+| A005 | Bosch ME7.1.1 | KLine | Audi, Volkswagen |
+| A006 | Bosch MED9.5.10 | CAN, KLine | Audi, Seat, Skoda, Volkswagen |
+| A007 | Bosch MED9.1 | CAN | Audi, Seat, Skoda, Volkswagen |
+| A008 | Bosch M5.92 | KLine | Audi, Seat, Skoda, Volkswagen |
+| A009 | Bosch MED9.1.2, Bosch MED9.1, Bosch MED9.1.3 | CAN | Audi, Volkswagen |
+| A010 | Bosch MED9.1.2, Bosch MED9.1, Bosch MED9.1.3 | CAN | Audi |
+| A011 | Siemens PPD 1.X | CAN, KLine | Audi, Seat, Skoda, Volkswagen |
+| A012 | Bosch EDC17 X, Bosch EDC17CP14 | CAN | Audi, Seat, Skoda, Volkswagen |
+| A013 | Bosch EDC17 X, Bosch EDC17CP04 | CAN | Audi, Seat, Skoda, Volkswagen |
+| A014 | Bosch ME7.1.1 | CAN | Audi, Volkswagen |
+| A015 | Bosch ME7.5, Bosch ME7.1 | KLine | Audi, Skoda, Volkswagen |
+| A016 | Bosch MED17.5.5, Bosch MED17 X | CAN | Audi, Seat, Skoda, Volkswagen |
+| A017 | Bosch MED17 X | CAN | Audi, Seat, Skoda, Volkswagen |
+| A018 | Bosch MED9.1 | CAN | Audi |
+| A019 | Siemens Simos Pcr2.x | CAN | Audi, Seat, Skoda, Volkswagen |
+| A021 | Bosch EDC17/MED17 Tricore | CAN | Generic |
+| A022 | Siemens Simos 8.2 | CAN | Audi |
+| A023 | Siemens Simos 8.4 | CAN | Audi |
+| A024 | Siemens Simos 8.5 | CAN | Audi |
+| A025 | Bosch EDC17C46 | CAN | Audi, Seat, Skoda, Volkswagen |
+| Al02 | Bosch MED7.6.1 | KLine | Alfa Romeo |
+| Al03 | Bosch ME2.1 | KLine | Alfa Romeo |
+| B001 | Bosch M5.2, Bosch M5.2.1, Siemens MS41, Siemens MS42, Siemens MS43, Siemens MSS50, Siemens MSS54, Bosch DDE3.0, Siemens MSS52 | KLine | BMW |
+| B002 | Bosch DDE4.0 | KLine | BMW, Land Rover, MG, Mini, Rover |
+| B003 | Bosch ME7.2 | KLine | BMW, Land Rover |
+| B004 | Bosch EDC16C35, Bosch EDC16C31 | CAN, KLine | BMW, Mini |
+| B005 | Bosch EDC16C35 | CAN, KLine | BMW |
+| BM01 | Siemens EMS 2 | KLine | Mini |
+| C001 | Bosch EDC15C2, Bosch EDC5C2 | KLine | Citroen, Fiat, Lancia, Peugeot, Suzuki |
+| C002 | Bosch EDC16C3 | KLine | Citroen, Peugeot |
+| C003 | Delphi DDCR | KLine | Citroen |
+| CR01 | Bosch EDC15C2 | KLine | Chrysler, Jeep |
+| CR02 | Bosch EDC16C2-9, Bosch EDC16C2-C2 | CAN, KLine | Chrysler, Jeep |
+| CR04 | Bosch EDC16U31 | CAN | Chrysler, Jeep |
+| CV01 | Bosch EDC16C39 | CAN | Chevrolet, Peugeot |
+| CV02 | Bosch EDC16C39 | CAN | Chevrolet |
+| D001 | Marelli 59M/5AM | KLine | Ducati |
+| EE02 | Bosch EDC15X E2p | KLine | Generic |
+| EE03 | Bosch ME7XX E2p | KLine | Generic |
+| EE04 | Bosch MED7.1.1 E2p | KLine | Generic |
+| EE05 | Bosch MED7.6.2 E2p, Bosch MED7.6.1 E2p | KLine | Generic |
+| EE06 | Bosch ME7.6.10 E2p | KLine | Generic |
+| EE07 | Bosch ME7.2.3 Hybrid E2p | KLine | Generic |
+| EE08 | Siemens SID 801/801A E2p | KLine | Generic |
+| EE09 | Siemens SID 804 E2p | KLine | Generic |
+| EE10 | Siemens SID 801/801A E2p | KLine | Generic |
+| F001 | Bosch M1.5.5 | KLine | Alfa Romeo, Fiat |
+| F002 | Bosch EDC15C5, Bosch EDC15C7, Bosch EDC15C, Bosch EDC15C7-2.13 | KLine | Alfa Romeo, Citroen, Fiat, Lancia, Peugeot |
+| F003 | Bosch ME7.3.1, Bosch ME3.1, Bosch ME7.H4 | KLine | Alfa Romeo, Fiat, Lancia |
+| F004 | Bosch EDC16C8, Bosch EDC16C9, Bosch EDC16C39, Bosch EDC16C | KLine | Alfa Romeo, Fiat, Lancia |
+| F005 | Marelli Multijet 6JF, Marelli Multijet | KLine | Fiat, Lancia |
+| F006 | Marelli IAW 59F, Marelli IAW 49F, Marelli IAW 4EF, Marelli IAW 5NF | KLine | Fiat |
+| F007 | Marelli Multijet 6SF, Marelli Multijet 6F3, Marelli Multijet MJD8DF | CAN | Alfa Romeo, Fiat |
+| F008 | Marelli 5SF3.M1/M2 | CAN | Fiat |
+| F009 | Bosch ME7.9.10, Bosch ME7.6.3 | CAN | Alfa Romeo, Fiat |
+| F010 | Marelli Multijet MJD8F2/3, Marelli Multijet MJD8DF | KLine | Fiat, Lancia |
+| F011 | Marelli Multijet MJD8F2/3 | CAN | Alfa Romeo, Fiat, Lancia |
+| F012 | Marelli Multijet MJD8F2/3 | KLine | Fiat, Lancia |
+| F013 | Marelli 5SF8/9 | CAN | Fiat |
+| F014 | Bosch EDC16C39 | KLine | Fiat, Suzuki |
+| F015 | Marelli Multijet 6F3 | KLine | Fiat, Lancia |
+| F016 | Bosch EDC16C39 | KLine | Fiat |
+| F017 | Bosch EDC16C39-5.5, Bosch EDC16C39 | CAN | Alfa Romeo, Fiat, Lancia |
+| F018 | Marelli MJD8GA, Marelli TwinAir MJD8GSF | CAN | Alfa Romeo, Fiat |
+| F019 | Marelli IAW 5SF8 | KLine | Fiat, Lancia |
+| F020 | Marelli IAW 5SF3 | KLine | Fiat, Lancia |
+| F021 | Marelli IAW MM9 | CAN | Fiat |
+| F022 | Marelli TwinAir MJD8GSW | CAN | Fiat |
+| FO01 | Bosch EDC16C3, Bosch EDC16C34, Bosch EDC16C34-5, Bosch EDC16C34-2 | CAN, KLine | Ford, Mazda |
+| FO02 | Bosch ME9.0 | CAN | Ford |
+| FO03 | Siemens SID 206 | CAN | Ford |
+| FO04 | Siemens SID 206 | CAN | Ford |
+| FO05 | Siemens SID 802/804 | CAN | Ford |
+| FO06 | Siemens SID 206 | CAN | Ford |
+| FO07 | Delphi DCM 3.5 | CAN | Ford |
+| FO08 | Siemens SID 803 | CAN | Ford |
+| FO09 | Marelli Multijet 6F3 | CAN | Ford |
+| FO10 | Siemens SID 803A-83M | CAN | Ford |
+| G001 | Bosch ME7.3H4, Bosch ME7.XX 512Kb | KLine | Ferrari, Generic |
+| G002 | Bosch ME7.XX 1Mb, Bosch ME7.0 | KLine | Generic, Volvo |
+| G003 | Multi ST10F273, Multi ST10F275, Multi ST10F296 | KLine | Generic |
+| G004 | Multi ST10F272, Multi ST10F280 | KLine | Generic |
+| G005 | Bosch EDC15P/EDC15V (VAG) | KLine | Generic |
+| G006 | Bosch EDC15CX | KLine | Generic |
+| G007 | Multi ST10F168 | KLine | Generic |
+| G008 | Multi ST10F269 | KLine | Generic |
+| G009 | Bosch ST10F296 (1024Kb) | KLine | Generic |
+| G010 | Bosch ME2.1 256Kb | KLine | Generic |
+| G011 | Sagem S2000 (C167/ST10) | KLine | Generic |
+| G012 | Delphi DDCR (C167/ST10), Siemens EMS3132 C167 | KLine | Generic |
+| G013 | Siemens SID 801/801A (C167/ST10), Siemens DMEEMS2 (C167/ST10) | KLine | Generic |
+| G014 | Bosch ST10F296 (832Kb + 1024Kb) | KLine | Generic |
+| G015 | Siemens SIM4LE/SIM4SE (C167/ST10) | KLine | Generic |
+| G016 | Siemens SIM4LKE (C167/ST10) | KLine | Generic |
+| G017 | Siemens MS42/MS43 (C167/ST10) | KLine | Generic |
+| H001 | Bosch EDC15C7 | KLine | Honda |
+| H002 | Bosch EDC16C7, Bosch EDC16C2-4 | KLine | Honda |
+| H003 | Bosch EDC16C2-4.50 | KLine | Honda |
+| HU01 | Bosch EDC15C2 | KLine | Hyundai, Kia |
+| I001 | Bosch EDC7 | KLine | Iveco |
+| I002 | Bosch EDC16C39 | KLine | Iveco |
+| J001 | Siemens SID 204 | CAN | Jaguar |
+| Ki01 | Bosch EDC16C39 | KLine | Hyundai, Kia |
+| KT01 | Bosch MED9.1 | CAN | KTM |
+| LT01 | Bosch EDC16C39, Bosch EDC16C9 | KLine | London Taxis International |
+| M001 | Bosch EDC16CP31, Bosch EDC15C6, Bosch EDC15C2, Bosch EDC15C5 | CAN, KLine | Jeep, Mercedes |
+| M002 | Bosch EDC16CP31-8, Bosch EDC16CP31, Bosch EDC16C2/3/4, Bosch EDC16C31, Bosch EDC16C32 | CAN, KLine | Chrysler, Jeep, Mercedes |
+| M003 | Bosch ME2.8 | KLine | Mercedes |
+| M004 | Siemens SIM4SE, Siemens SIM4LE | KLine | Mercedes |
+| M005 | Siemens SIM4LKE | KLine | Mercedes |
+| M006 | Bosch ME2.1 | KLine | Mercedes |
+| M007 | Bosch ME9.7 | CAN | Mercedes |
+| MT01 | Denso 4D56/4M41 | CAN | Mitsubishi |
+| MZ01 | Denso RF7K/RF8K, Denso RFAR/RFYG | CAN | Mazda |
+| MZ02 | Denso RF8G, Denso R2AB | CAN | Mazda |
+| MZ03 | Denso R2AB, Denso R2AX | CAN | Mazda |
+| N001 | Bosch EDC15C2 | KLine | Nissan |
+| N002 | Bosch EDC16CP33 | CAN, KLine | Nissan, Renault |
+| N003 | Bosch Nozzle Codes | CAN, KLine | Nissan, Renault |
+| O001 | Delco GM PT, Delco Multec, Siemens Simtec, Siemens Simtec 70, Siemens Simtec 90, Bosch EDC15M, Bosch M2.8.3, Bosch M1.5.5, Delco LVP4, Delco LVP11 | KLine | Holden, Isuzu, Opel, Saab, Vauxhall |
+| O002 | Marelli Multijet 6JO, Marelli Multijet | KLine | Opel, Suzuki, Vauxhall |
+| O004 | Bosch EDC16C9, Bosch EDC16C39 | CAN | Holden, Opel, Saab, Vauxhall |
+| O005 | Bosch ME7.6.2 | CAN | Opel, Vauxhall |
+| O006 | Marelli MJD 602/3 | CAN | Opel, Suzuki, Vauxhall |
+| O007 | Marelli MJD 602, Marelli MJD 602/3 | KLine | Opel, Vauxhall |
+| O008 | Bosch ME1.5.5, Bosch M1.5.5 | KLine | Opel, Vauxhall |
+| O010 | Denso AX36 CAN | CAN | Opel, Vauxhall |
+| O011 | Bosch PSG16 | CAN | Holden, Opel, Vauxhall |
+| O012 | Denso LRDX Hybrid | CAN | Opel, Vauxhall |
+| O013 | Denso MFDX CAN, Denso AP47 CAN | CAN | Opel, Vauxhall |
+| P001 | Bosch EDC16C34, Bosch EDC16CP39 | CAN, KLine | Citroen, Lancia, Peugeot |
+| P002 | Bosch MP7.4.4 | KLine | Citroen, Peugeot |
+| P003 | Marelli 6LPA | KLine | Citroen, Peugeot |
+| P004 | Siemens SID 803A | CAN, KLine | Citroen, Fiat, Peugeot |
+| P005 | Siemens SID 801/801A | KLine | Citroen, Peugeot |
+| P006 | Siemens SID 803 | KLine | Peugeot |
+| P007 | Bosch MED17.4 | CAN | Peugeot |
+| P010 | Delphi DCM 3.5 | CAN | Citroen, Peugeot |
+| P011 | Siemens SID 804 | KLine | Citroen, Peugeot |
+| PS01 | Bosch ME7.1.1 | KLine | Porsche |
+| PS02 | Bosch M5.2.2 | KLine | Porsche |
+| PS03 | Bosch ME7.8.4 | KLine | Porsche |
+| PS04 | Bosch ME7.8.4 | KLine | Porsche |
+| PS05 | Bosch ME7.8.1, Bosch ME7.8.2 | CAN, KLine | Porsche |
+| PS06 | Bosch ME7.8.2 | CAN, KLine | Porsche |
+| R001 | Delphi DDCR | KLine | Renault |
+| R002 | Bosch EDC15C3, Bosch EDC15C13, Bosch EDC15C2 | KLine | Mitsubishi, Nissan, Opel, Renault, Vauxhall, Volvo |
+| R003 | Sagem S3000 | CAN, KLine | Renault |
+| R004 | Continental EMS3130 | CAN | Renault |
+| R005 | Bosch EDC16CP33, Bosch EDC16C3 | CAN, KLine | Renault |
+| R006 | Siemens Sirius 32 | CAN | Renault |
+| R007 | Sagem S3000 | CAN, KLine | Renault |
+| R008 | Siemens Sirius 34 | KLine | Renault |
+| R009 | Siemens Sirius 32 | KLine | Renault |
+| R012 | Siemens EMS3150 | CAN | Renault |
+| R013 | Delphi DCM 1.2 | KLine | Renault |
+| R014 | Siemens SID 305 Tricore | CAN | Nissan, Renault |
+| R015 | Siemens SID 304 | CAN | Renault |
+| RR01 | Lucas Mems3 | KLine | Land Rover |
+| RR03 | Siemens SID 201/203/204 | CAN | Land Rover |
+| RR04 | Bosch EDC16CP39 | CAN | Land Rover |
+| S001 | Bosch MEG1.0, Bosch MEG1.1 | KLine | MCC-Smart |
+| S002 | Bosch EDC16CP31/32 | CAN, KLine | MCC-Smart, Mitsubishi |
+| S003 | Bosch EDC15C5 | KLine | MCC-Smart |
+| SA01 | Saab Trionic-7 | CAN | Saab |
+| SA02 | Saab Trionic-8 | CAN | Saab |
+| V001 | Bosch EDC16C31 | KLine | Volvo |
+| W001 | Bosch EDC16U1, Bosch EDC16U31 | CAN, KLine | Volkswagen |
+| W002 | Bosch EDC16U1, Bosch EDC16U31 | CAN, KLine | Volkswagen |
+| W003 | Bosch EDC16C4 | KLine | Audi |
+| W004 | Bosch EDC16C4 | KLine | Audi |
+| W005 | Bosch EDC16C34 | CAN, KLine | Audi |
+| W006 | Bosch EDC16C34 | CAN, KLine | Audi |
+| W007 | Bosch EDC16CP34-4.4 | CAN | Volkswagen |
+| W008 | Bosch MED17.5.2 | CAN | Volkswagen |
+
+## License
+GNU GPLv3

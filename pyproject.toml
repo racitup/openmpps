@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openmpps"
+version = "0.1.0"
+requires-python = ">=3.12"
+authors = [
+  {name = "Richard Case", email = "racitup0@gmail.com"},
+]
+
+description = "Open MPPS - CAN/KLine ECU Reprogramming"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["CAN", "ECU", "UDS", "Vehicle"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Programming Language :: Python :: 3",
+  "Operating System :: Microsoft :: Windows",
+]
+
+dependencies = [
+  "udsoncan>=1.26",   # UDS (ISO 14229) application layer: named services, request/response codecs, NRCs
+  "can-isotp>=2.0",   # ISO-TP (ISO 15765-2) segmentation / reassembly
+]
+
+[tool.setuptools]
+packages = ["openmpps", "openmpps.cable", "openmpps.ecu", "openmpps.protocol", "openmpps.utils"]
+
+[tool.setuptools.package-dir]
+openmpps = "."
+
+[tool.setuptools.package-data]
+"openmpps.cable" = ["dll/*.dll"]
+"openmpps.ecu" = ["dll/*.dll"]
+
+#[project.urls]
+#Documentation = "https://github.com/me/OpenMPPS.git"
+#Repository = "https://github.com/me/OpenMPPS.git"
+#"Bug Tracker" = "https://github.com/me/OpenMPPS/issues"
+#
+#[project.scripts]
+#
+#
+#[project.gui-scripts]
+#
+#
+#[project.entry-points]
+#
