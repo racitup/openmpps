@@ -57,7 +57,8 @@ Use at your own risk.
 
 | Driver Name | Identify | Read | Write |
 |---|---|---|---|
-| F011 | :white_check_mark: Yes | :white_check_mark: Yes | :x: No |
+| F011 | :white_check_mark: Yes | :white_check_mark: Yes | :white_check_mark: Yes |
+| Suzuki_Marelli_8DS | :x: No | :x: No | :x: No |
 
 ### MPPS V18 DLLs
 

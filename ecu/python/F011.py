@@ -73,6 +73,8 @@ from ...protocol.marelli import MarelliBoot
 from ...diagnostics import did, dtc, fiat
 from ...programming import powerpc
 from ...programming.marelli import key_lvl62, boot_calc_key
+from ...checksum.python import marelli_8 as checksum
+from ...utils.tracer import TraceLevel
 
 # -- CAN identity -------------------------------------------------------------
 BAUD = 500_000
@@ -168,6 +170,30 @@ def write(cable, image: bytes, progress=None) -> None:
     (mpps_shim/calls_write.log)."""
     uds = UdsClient(cable)          # protocol/uds
     boot = MarelliBoot(cable)       # protocol/marelli - Marelli 6/8-series boot protocol
+
+    # === Checksum (F011.dll's FileData / MM8_FixChecksums) ===============
+    # Always auto-correct the image's flash checksums before writing, so a modified
+    # calibration is never written with stale checksums (the ECU would reject or
+    # mis-run it). A correction means the file had been edited: logged at ERROR so it
+    # is always visible in the trace. A raw read written straight back needs none.
+    # Runs before any bus contact; raises (aborting the write) on an unsupported size.
+    image = bytearray(image)
+    found, corrected = checksum.fix(image)                     # checksum/python/marelli_8
+    if not found:
+        # No AA 55 CC 33 block = not a valid MJD8 calibration (wrong file / other ECU /
+        # corrupt). The DLL aborts here too ("Unknown File"); refuse rather than flash an
+        # unrecognised image. Raised before any bus contact, so the ECU is untouched.
+        raise WrongImageError(
+            "image has no MM8 checksum markers (AA 55 CC 33) - not a valid MJD8 "
+            "calibration for this ECU; refusing to write it")
+    if corrected:
+        cable.tracer.string(
+            f"CHECKSUM: {corrected} of {found} flash checksum(s) were wrong and have been "
+            f"corrected - the image was modified", TraceLevel.ERROR)
+    else:
+        cable.tracer.string(f"checksum: {found} flash checksum(s) verified, none needed fixing",
+                            TraceLevel.DEBUG)
+    image = bytes(image)
 
     # === WriteEcu: diag liveness check (ISO-TP mode 3) ===================
     cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)   # Can_Open_Ids(diag)
