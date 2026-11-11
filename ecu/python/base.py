@@ -33,6 +33,14 @@ class WrongEcuError(Exception):
     "A driver's read/write found the connected ECU is not one it handles."
 
 
+class WrongImageError(Exception):
+    "The image handed to write() does not match the connected ECU (wrong size)."
+
+
+class VerifyError(Exception):
+    "A post-write read-back did not match the image that was written."
+
+
 @dataclass(frozen=True)
 class Application:
     """One vehicle this driver serves - a single DataBase.ini engine line.

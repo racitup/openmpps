@@ -56,21 +56,6 @@ class Tracer:
         their logger to keep those lines in the trace instead."""
         return _TracerLogHandler(self)
 
-
-class _TracerLogHandler(logging.Handler):
-    "Bridges stdlib log records into a Tracer (WARNING+ -> ERROR row, else DEBUG)."
-
-    def __init__(self, tracer: Tracer) -> None:
-        super().__init__()
-        self._tracer = tracer
-
-    def emit(self, record: logging.LogRecord) -> None:
-        level = TraceLevel.ERROR if record.levelno >= logging.WARNING else TraceLevel.DEBUG
-        try:
-            self._tracer.string(self.format(record), level)
-        except Exception:
-            self.handleError(record)
-
     # ------------------------------------------------------------- CAN decode
     @property
     def _decoder(self):
@@ -108,3 +93,18 @@ class _TracerLogHandler(logging.Handler):
 
     def KLine(self, data: bytes, rx: bool) -> None:
         pass                            # K-line decoding: TODO
+
+
+class _TracerLogHandler(logging.Handler):
+    "Bridges stdlib log records into a Tracer (WARNING+ -> ERROR row, else DEBUG)."
+
+    def __init__(self, tracer: Tracer) -> None:
+        super().__init__()
+        self._tracer = tracer
+
+    def emit(self, record: logging.LogRecord) -> None:
+        level = TraceLevel.ERROR if record.levelno >= logging.WARNING else TraceLevel.DEBUG
+        try:
+            self._tracer.string(self.format(record), level)
+        except Exception:
+            self.handleError(record)

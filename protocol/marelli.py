@@ -170,6 +170,37 @@ class MarelliBoot:
                 progress(addr - start, end - start)
         return bytes(out)
 
+    def erase(self, start: int, end: int, sector: int = ERASE_SECTOR) -> None:
+        """EraseFlash 31: erase each `sector` (128 KB) in [start, end). One frame per
+        sector - `31 <addr4>` (the cable prepends the 0x05 ISO-TP length; the DLL's
+        trailing FF FF buffer padding is past that length, so the on-wire frame is the
+        same). Positive reply SID is 0x71 (0x31 + 0x40)."""
+        addr = start
+        while addr < end:
+            self.cable.write(b"\x31" + _be4(addr))
+            reply = self.cable.read()
+            if not reply or reply[0] != 0x71:
+                raise BootError(f"erase {addr:#x} failed: "
+                                f"{reply.hex() if reply else 'no reply'}")
+            addr += sector
+
+    def write_memory(self, start: int, end: int, image: bytes,
+                     block: int = BLOCK, progress=None) -> None:
+        """WriteMemoryByAddress 3D over [start, end): image[addr] in `block`-byte
+        blocks, `3D <addr4><len2><data>` (the cable prepends the 0x67 ISO-TP length =
+        block+7, as the DLL builds). Positive reply SID is 0x7D (0x3D + 0x40)."""
+        addr = start
+        while addr < end:
+            n = min(block, end - addr)
+            self.cable.write(b"\x3d" + _be4(addr) + _be2(n) + image[addr:addr + n])
+            reply = self.cable.read()
+            if not reply or reply[0] != 0x7d:
+                raise BootError(f"write {addr:#x} failed: "
+                                f"{reply.hex() if reply else 'no reply'}")
+            addr += n
+            if progress:
+                progress(addr - start, end - start)
+
     def end_transfer(self) -> None:
         "End-of-transfer marker (3D 02 00 00 B6 00 02 10 EF), sent after a read or write."
         self.cable.write(b"\x3d\x02\x00\x00\xb6\x00\x02\x10\xef")

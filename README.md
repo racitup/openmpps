@@ -17,8 +17,11 @@ A framework that lets you use and build upon your existing MPPS tool.
 ### Disclaimer
 
 This software could erase or otherwise corrupt your vehicle ECU's software.
+
 The author and wider community bears no liability for any damage caused.
+
 Tuning your vehicle my also breach laws in your country.
+
 Use at your own risk.
 
 ### TODO

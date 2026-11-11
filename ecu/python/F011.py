@@ -60,7 +60,9 @@ Security host callbacks are not resolved at all (see options= below).
 """
 from __future__ import annotations
 
-from .base import Application, EcuDriver, WrongEcuError
+import time
+
+from .base import Application, EcuDriver, VerifyError, WrongEcuError, WrongImageError
 
 # Protocol library (cable-agnostic). These modules are the next build step; the
 # sequences below are written to their intended API so the driver reads as the
@@ -87,6 +89,44 @@ ECU_TYPES = {
 }
 
 
+def _enter_boot(cable, uds, boot) -> int:
+    """Enter the ECU boot loader and upload the stub + loaders; returns the ECU-type
+    id. The boot-entry shared by DoReadFlash and DoWriteFlash (the write runs it twice
+    - once to program, once to verify): boot probe, then the diag session + security,
+    then the raw boot handshake (connect / unlock / set-address / stub / loaders).
+    Leaves the boot channel open in RAW mode; the caller opens ISO-TP (mode 2) for the
+    bulk 23/3D transfer."""
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX)             # Can_Open_Ids(boot, raw)
+    boot.probe()                                              # Raw07 probe
+    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)  # Can_Open_Ids(diag)
+    uds.session(0x62)                                         # DiagnosticSessionControl 10 62
+    uds.security_access(SEC_LEVEL, key_lvl62)                 # SecurityAccess 27 62 / 27 63
+    # DoReadFlash/DoWriteFlash tighten the timing (24 00 / 30 12 00) for the boot work.
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # Can_Open_Ids(boot)
+    boot.connect()                                           # Raw01 + 17 00 10 C1
+    boot.unlock(boot_calc_key)                               # 8x 12-seed / 13-key
+    boot.set_address(powerpc.STUB_SRAM)                      # Raw02
+    boot.upload_stub(powerpc.STUB)                           # Raw03: PPC stub
+    return boot.upload_loaders([                             # 0xABBADEAD nonce upload
+        (powerpc.LOADER1, powerpc.LOADER1_SRAM),
+        (powerpc.LOADER2, powerpc.LOADER2_SRAM),
+    ])
+
+
+def _exit_boot(cable, boot, flag: bool = True) -> None:
+    """End-of-transfer teardown, as Boot_ReadFlash_23 / Boot_WriteFlash_3D /
+    Boot_VerifyRead256_23 end: the write-flag (3D 02 00 00 B6, on the ISO-TP channel),
+    then reopen the boot channel RAW and send the 01 11 exit to hand the ECU back to
+    its normal firmware. `flag=False` for a path that transferred nothing (the write
+    size gate), which exits without a write-flag - matching DoWriteFlash's size-mismatch
+    branch. Without the 01 11 exit the ECU keeps running the loaders and the next
+    session's TesterPresent times out."""
+    if flag:
+        boot.end_transfer()                                 # 3D 02 00 00 B6
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+    boot.exit()                                             # Raw0111 exit -> normal mode
+
+
 def read(cable, progress=None) -> bytes:
     """Exact reimplementation of F011.dll's ReadEcu, over our own protocols/cable:
     an ident-verify over the diag channel (TesterPresent + ReadEcuIdent, reject the
@@ -106,41 +146,87 @@ def read(cable, progress=None) -> bytes:
         raise WrongEcuError(f"This ecu is a {fiat_id} - please use the correct driver")
 
     # === DoReadFlash: the boot read ======================================
-    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX)             # Can_Open_Ids(boot, raw)
-    boot.probe()                                              # Raw07 probe
-    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)  # Can_Open_Ids(diag)
-    uds.session(0x62)                                         # DiagnosticSessionControl 10 62
-    uds.security_access(SEC_LEVEL, key_lvl62)                 # SecurityAccess 27 62 / 27 63
-    # DoReadFlash tightens the timing (24 00 / 30 12 00) before the boot loader work.
-    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # Can_Open_Ids(boot)
-    boot.connect()                                           # Raw01 + 17 00 10 C1
-    boot.unlock(boot_calc_key)                               # 8x 12-seed / 13-key
-    boot.set_address(powerpc.STUB_SRAM)                      # Raw02
-    boot.upload_stub(powerpc.STUB)                           # Raw03: PPC stub
-    ecu_type = boot.upload_loaders([                        # 0xABBADEAD nonce upload
-        (powerpc.LOADER1, powerpc.LOADER1_SRAM),
-        (powerpc.LOADER2, powerpc.LOADER2_SRAM),
-    ])
+    ecu_type = _enter_boot(cable, uds, boot)                 # probe -> 10 62 / 27 -> loaders
     _start, _end, size = ECU_TYPES[ecu_type >> 16]
     # Same tightened timing (24 00 / 30 12 00) for the bulk transfer.
     cable.open_can(BAUD, tp.ISOTP, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # Can_Open_Ids(boot, mode 2)
     try:
         return boot.read_memory(0, size, block=0x60, progress=progress)  # bulk 23 read
     finally:
-        boot.end_transfer()                                 # 3D 02 00 00 B6 end-of-read
-        cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
-        boot.exit()                                         # Raw0111 exit -> normal mode
+        _exit_boot(cable, boot)                             # 3D 02 00 00 B6 + Raw0111 exit
         cable.close_can()
 
 
 def write(cable, image: bytes, progress=None) -> None:
-    "Calibration write - not yet wired into the Python engine (read first)."
-    raise NotImplementedError("F011 write via the Python driver is not implemented yet")
+    """Exact reimplementation of F011.dll's WriteEcu + DoWriteFlash, over our own
+    protocols/cable. Writes the CALIBRATION area only (never the program): the ECU-type
+    gate picks the range and the required image size, and a size mismatch aborts before
+    any erase. Flow: diag TesterPresent liveness check -> read ident F1A0 (shown, not a
+    reject gate - unlike read()) -> enter boot, read ECU type -> EraseFlash 31 (128 KB
+    sectors) -> WriteFlash 3D (0x60 blocks) -> settle 1 s -> re-enter boot and read back
+    the first 0x100 bytes (DoWriteFlash's VerifyRead256). Verified against a real capture
+    (mpps_shim/calls_write.log)."""
+    uds = UdsClient(cable)          # protocol/uds
+    boot = MarelliBoot(cable)       # protocol/marelli - Marelli 6/8-series boot protocol
+
+    # === WriteEcu: diag liveness check (ISO-TP mode 3) ===================
+    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)   # Can_Open_Ids(diag)
+    uds.tester_present()                                        # WriteEcu aborts if silent
+
+    # === DoWriteFlash =====================================================
+    # Ident F1A0. DoWriteFlash itself only reads + displays this, but we add the same
+    # 6F3 reject that read() does (strstr(fiat_ident, "6F3")) so the wrong (6-series)
+    # ECU is turned away BEFORE any boot entry or erase - a safety gate the stock DLL
+    # leaves to the ECU-type / image-size check alone.
+    record = uds.read_ident(0xF1A0)["data"]                    # Uds_ReadEcuIdent_22F1A0
+    fiat_id = dict(fiat.parse_did(0xF1A0, record)).get("Fiat Identification Number", "")
+    if "6F3" in fiat_id:
+        raise WrongEcuError(f"This ecu is a {fiat_id} - please use the correct driver")
+
+    ecu_type = _enter_boot(cable, uds, boot)                   # probe -> 10 62 / 27 -> loaders
+    start, end, size = ECU_TYPES[ecu_type >> 16]
+    cable.open_can(BAUD, tp.ISOTP, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # boot mode 2
+
+    # ECU-type / file-size gate (g_FlashFileStream size vs the ECU type). A mismatch
+    # exits the boot loader WITHOUT writing anything and aborts.
+    if len(image) != size:
+        _exit_boot(cable, boot, flag=False)                   # Raw0111 exit, no write-flag
+        cable.close_can()
+        raise WrongImageError(
+            f"image is {len(image):#x} bytes but this ECU (type {ecu_type >> 16:#06x}) "
+            f"needs {size:#x} - wrong file for this ECU")
+
+    try:
+        # Erase then program the calibration area.
+        boot.erase(start, end)                                # EraseFlash 31, 128 KB sectors
+        boot.write_memory(start, end, image, block=0x60, progress=progress)  # WriteFlash 3D
+        _exit_boot(cable, boot)                               # 3D 02 00 00 B6 + Raw0111 exit
+
+        # Settle, then re-enter the boot loader and read back the first 0x100 bytes -
+        # DoWriteFlash's VerifyRead256. The DLL only checks the reads got a positive
+        # response; we additionally compare the bytes to the image. 0..0x100 is the
+        # program header, which the calibration write does not touch, so a healthy ECU
+        # must read back exactly what the file holds there.
+        time.sleep(1.0)                                       # Sleep(1000)
+        _enter_boot(cable, uds, boot)                         # full re-entry
+        cable.open_can(BAUD, tp.ISOTP, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+        readback = boot.read_memory(0, 0x100, block=0x60)    # VerifyRead256
+        if readback != image[:len(readback)]:
+            raise VerifyError(
+                f"post-write read-back of the first {len(readback):#x} bytes does not "
+                f"match the image - the write may not have taken, or this is the wrong file")
+    finally:
+        # Always hand the ECU back to normal mode (3D 02 00 00 B6 + Raw0111 exit),
+        # even if erase/write/verify threw partway - otherwise it sits in the loader
+        # and the next session's TesterPresent times out.
+        _exit_boot(cable, boot)
+        cable.close_can()
 
 
 # The DIDs EcuData reads on the diag channel, each with the parser for its layout
 # (mirrors F011.dll: F1A0 identity block + the immobiliser/odometer status DIDs).
 # A DID the ECU does not answer is simply skipped.
+# TODO: move generic functionality to generic
 IDENT_DIDS = [
     (0xF1A0, fiat.parse_did),      # ECU identification block (HW/SW numbers, ISO code)
     (0x2000, fiat.parse_did),      # immobiliser status bits
