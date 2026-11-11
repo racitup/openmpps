@@ -263,26 +263,32 @@ IDENT_DIDS = [
 ]
 
 
-def identify(cable) -> dict:
+def identify(cable, make=None) -> dict:
     """Read the ECU identity on the diag channel: the same DIDs F011.dll's EcuData
-    reads, each decoded to labelled fields (see diagnostics/fiat.py). Returns
-    {'fields': [(label, value), ...]}."""
+    reads, each decoded to labelled fields (see diagnostics/fiat.py). `make` is the
+    vehicle OEM (from the UI/driver descriptor, e.g. 'Fiat'), used to resolve DTC text
+    OEM-first then generic. Returns {'fields': [(label, value), ...]}."""
     uds = UdsClient(cable)                      # protocol/uds
     cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)
     try:
         uds.tester_present()
         fields: list = []
         for did_num, parser in IDENT_DIDS:
-            fields += did.read_did(uds, did_num, parser)
+            fields += did.read_did_uds(uds, did_num, parser)
         # Read and clear DTCs, as F011.dll's EcuData does (some ECUs will not
         # program while fault codes are stored). Each code goes in the Name column,
-        # its description (from ecu/DtcCodes) in the Value column.
-        codes, cleared = dtc.read_and_clear(uds)
+        # its description (dtc-database, OEM-first then generic) in the Value column.
+        codes, cleared = dtc.read_and_clear_uds(uds)
         if codes:
             fields.append(("DTCs", f"{len(codes)} found"
                            + (" and cleared" if cleared else " (clear failed)")))
-            fields += [(code, dtc.describe(code) or f"(status {status:#04x})")
-                       for code, status in codes]
+            tracer = getattr(cable, "tracer", None)
+            for code, status in codes:
+                if tracer:                      # full statusOfDTC decode -> Trace (Decoded)
+                    tracer.string(f"{code} status {status:#04x}: "
+                                  f"{', '.join(dtc.decode_status(status)) or '(no flags set)'}",
+                                  TraceLevel.DECODED)
+                fields.append((code, dtc.status_value(status, dtc.describe(code, make))))
         else:
             fields.append(("DTCs", "none stored"))
         return {"fields": fields}

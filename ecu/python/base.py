@@ -74,15 +74,10 @@ class EcuDriver:
     # Protocol sequences. Signatures:
     #   read(cable, progress=None)          -> bytes            (full flash image)
     #   write(cable, image, progress=None)  -> None             (raises on failure)
-    #   identify(cable)                     -> dict             (ident fields)
+    #   identify(cable, make=None)          -> dict             (ident fields; make = OEM)
     read: Optional[Callable] = None
     write: Optional[Callable] = None
     identify: Optional[Callable] = None
-
-    @property
-    def drv_file(self) -> str:
-        "The historic .Drv name, so a Python driver and its DLL twin share an id."
-        return f"{self.id}.Drv"
 
     def rows(self) -> list[dict]:
         "This driver's applications as DataBase.ini-style row dicts for the UI."
@@ -94,7 +89,11 @@ class EcuDriver:
                 'Connection': self.connection,
                 'Read': int(self.can_read), 'Write': int(self.can_write),
                 'AutoChecksum': int(self.auto_checksum), 'Note': app.note,
-                'DrvFile': self.drv_file, 'ChecksumModule': self.checksum_module,
+                # Bare id, not a filename: a Python driver has no driver *file* to name
+                # (the DLL twin's DataBase row carries the real <id>.Drv). This shares the
+                # 'DrvFile' column with the DLL rows; every consumer takes splitext()[0],
+                # which is the id either way.
+                'DrvFile': self.id, 'ChecksumModule': self.checksum_module,
             })
         return out
 

@@ -21,7 +21,7 @@ from .base import Application, EcuDriver, VerifyError, WrongEcuError, WrongImage
 from ...protocol import transport as tp
 from ...protocol.uds import UdsClient
 from ...protocol.marelli import MarelliBoot
-from ...diagnostics import did, dtc, fiat
+from ...diagnostics import did, dtc, fiat, suzuki
 from ...programming import powerpc
 from ...programming.marelli import key_lvl62, boot_calc_key
 from ...checksum.python import marelli_8 as checksum
@@ -29,9 +29,11 @@ from ...utils.tracer import TraceLevel
 
 # -- CAN identity -------------------------------------------------------------
 BAUD = 500_000
-DIAG_TX, DIAG_RX = 0x18DA10F1, 0x18DAF110          # mode 3 (ISO-TP exact DLC)
-BOOT_TX, BOOT_RX = 0x1E394001, 0x1E3D4001          # mode 6 raw / mode 2 ISO-TP
-SEC_LEVEL = 0x62                                    # SecurityAccess request sub-func
+# From O006.dll (Suzuki/Opel/GM Marelli 6-series). 11-bit, standard OBD addressing -
+# contrast F011's 29-bit 18DA10F1/18DAF110 and 1E39/1E3D boot ids.
+DIAG_TX, DIAG_RX = 0x7E0, 0x7E8                     # mode 2 (11-bit ISO-TP) - Can_Open_Diag_7E0
+BOOT_TX, BOOT_RX = 0x680, 0x681                     # mode 6 raw / mode 2 ISO-TP (boot)
+SEC_LEVEL = 0x62                                    # TODO: 8DS boot uses UDS 27 level 01/02 (still F011's value - read/write not adapted yet)
 
 # ECU-type id (high word) -> (calib_start, calib_end, required_image_size).
 # Read is always 0..image_size; write targets calib_start..calib_end.
@@ -200,40 +202,50 @@ def write(cable, image: bytes, progress=None) -> None:
         cable.close_can()
 
 
-# The DIDs EcuData reads on the diag channel, each with the parser for its layout
-# (mirrors F011.dll: F1A0 identity block + the immobiliser/odometer status DIDs).
-# A DID the ECU does not answer is simply skipped.
-# TODO: move generic functionality to generic
-IDENT_DIDS = [
-    (0xF1A0, fiat.parse_did),      # ECU identification block (HW/SW numbers, ISO code)
-    (0x2000, fiat.parse_did),      # immobiliser status bits
-    (0x2001, fiat.parse_did),      # odometer (km)
-    (0x2002, fiat.parse_did),      # odometer at last programming
-    (0x2003, fiat.parse_did),      # ECU flash count
-    (0x2010, fiat.parse_did),      # ECU programming status
+# The KWP identifiers EcuData reads on the diag channel - service 0x1A
+# (ReadECUIdentification), NO SecurityAccess - each with its parser (diagnostics/
+# suzuki.py). Recovered from O006.dll (Uds_ReadEcuIdent_1A). An identifier the ECU does
+# not answer is simply skipped; on a real 8DS only 0x90 (VIN) and 0x99 (prog date)
+# answer - 0x92/0x96/0x97/0xC1 do not (different identifier numbers on the 8DS).
+IDENT_IDS = [
+    (0x90, suzuki.parse_ident),    # VIN
+    (0xC1, suzuki.parse_ident),    # hardware number
+    (0x92, suzuki.parse_ident),    # Marelli hardware number
+    (0x96, suzuki.parse_ident),    # Marelli software number
+    (0x97, suzuki.parse_ident),    # engine code
+    (0x99, suzuki.parse_ident),    # programming date
 ]
 
 
-def identify(cable) -> dict:
-    """Read the ECU identity on the diag channel: the same DIDs F011.dll's EcuData
-    reads, each decoded to labelled fields (see diagnostics/fiat.py). Returns
-    {'fields': [(label, value), ...]}."""
-    uds = UdsClient(cable)                      # protocol/uds
-    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)
+def identify(cable, make=None) -> dict:
+    """Read the ECU identity on the diag channel (11-bit 0x7E0/0x7E8, mode 2): the KWP
+    0x1A ReadECUIdentification identifiers O006.dll's EcuData reads, each decoded to
+    labelled fields (see diagnostics/suzuki.py). No SecurityAccess needed. `make` is the
+    vehicle OEM (from the UI/driver descriptor, e.g. 'Suzuki'), used to resolve DTC text
+    OEM-first then generic. Returns {'fields': [(label, value), ...]}."""
+    uds = UdsClient(cable, kwp=True)            # protocol/uds - KWP2000 dialect (bare 3E, 1A)
+    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX)
     try:
         uds.tester_present()
         fields: list = []
-        for did_num, parser in IDENT_DIDS:
-            fields += did.read_did(uds, did_num, parser)
-        # Read and clear DTCs, as F011.dll's EcuData does (some ECUs will not
-        # program while fault codes are stored). Each code goes in the Name column,
-        # its description (from ecu/DtcCodes) in the Value column.
-        codes, cleared = dtc.read_and_clear(uds)
+        for id_num, parser in IDENT_IDS:
+            fields += did.read_did_kwp(uds, id_num, parser)
+        # Read and clear DTCs, as O006.dll's EcuData does (some ECUs will not
+        # program while fault codes are stored). This ECU is KWP2000: read via service
+        # 0x18 (not UDS 0x19 02), clear via 0x14 with a 2-byte group - see
+        # dtc.read_and_clear_kwp. Each code goes in the Name column, its description
+        # (from ecu/DtcCodes) in the Value column.
+        codes, cleared = dtc.read_and_clear_kwp(uds)
         if codes:
             fields.append(("DTCs", f"{len(codes)} found"
                            + (" and cleared" if cleared else " (clear failed)")))
-            fields += [(code, dtc.describe(code) or f"(status {status:#04x})")
-                       for code, status in codes]
+            tracer = getattr(cable, "tracer", None)
+            for code, status in codes:
+                if tracer:                      # full statusOfDTC decode -> Trace (Decoded)
+                    tracer.string(f"{code} status {status:#04x}: "
+                                  f"{', '.join(dtc.decode_status(status)) or '(no flags set)'}",
+                                  TraceLevel.DECODED)
+                fields.append((code, dtc.status_value(status, dtc.describe(code, make))))
         else:
             fields.append(("DTCs", "none stored"))
         return {"fields": fields}
@@ -241,31 +253,19 @@ def identify(cable) -> dict:
         cable.close_can()
 
 
-# -- Self-describing driver descriptor (replaces DataBase.ini/.json for F011) --
+# -- Self-describing driver descriptor (replaces DataBase.ini/.json) --
 DRIVER = EcuDriver(
     id="Suzuki_Marelli_8DS",
     ecu_make="Marelli",
-    ecu_type="Multijet MJD8F2/3",
-    part_numbers=("55255948",),
-    checksum_module="Fiat Marelli MJD",          # auto-checksum handled by the ECU type gate
-    # WriteEcu reads GetSpeed/AskReadLen but never uses them; GetComms/GetSecurity
-    # are not resolved. (Matches DataBase.json, from mpps_option_scan.)
+    ecu_type="Multijet MJD 8DS",
+    part_numbers=("33920-60P01",),
+    checksum_module="",
     options={"speed": "ignored", "data": "ignored",
              "comms": "unused", "security": "unused"},
     connection="CAN",
     can_read=True, can_write=True, auto_checksum=True, frm_time=5,
     applications=[
-        Application("Alfa Romeo", "Mito", "1.3 JTDM"),
-        Application("Fiat", "500", "1.3 JTDM"),
-        Application("Fiat", "Doblò", "1.3 JTDM"),
-        Application("Fiat", "Ducato", "2.0 JTDM"),
-        Application("Fiat", "Ducato", "2.3 JTDM"),
-        Application("Fiat", "Fiorino", "1.3 JTDM"),
-        Application("Fiat", "Grande Punto", "1.3 JTDM"),
-        Application("Fiat", "Qubo", "1.3 JTDM"),
-        Application("Fiat", "Strada", "1.3 JTDM"),
-        Application("Lancia", "Musa", "1.3 JTDM"),
-        Application("Lancia", "Ypsilon", "1.3 JTDM"),
+        Application("Suzuki", "Swift", "1.3 JTDM (DDiS)"),
     ],
     read=read, write=write, identify=identify,
 )

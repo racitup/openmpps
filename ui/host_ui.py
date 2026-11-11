@@ -465,7 +465,7 @@ class HostUI:
         ecu_grp.columnconfigure(5, weight=1)
         self.cb_network = add(net_row, 0, 0, "Network", self.var_network, NETWORK_TYPES, self._on_filter_change, width=10)
         self.cb_protocol = add(net_row, 0, 1, "Protocol", self.var_protocol, PROTOCOLS, self._on_filter_change, width=10)
-        self.cb_ecu = add(ecu_grp, 2, 0, "ECU", self.var_ecu, [], self._on_ecu_change, width=40, span=3)
+        self.cb_ecu = add(ecu_grp, 2, 0, "ECU", self.var_ecu, [], self._on_ecu_change, width=50, span=3)
         self.btn_identify = ttk.Button(ecu_grp, text="Identify", command=self.on_identify)
         self.btn_identify.grid(row=2, column=4, columnspan=2, sticky="e", padx=6, pady=2)
 
@@ -960,7 +960,7 @@ class HostUI:
             ("Make", row["Make"]), ("Model", row["Model"]), ("Engine", row["Engine"]),
             ("ECU Maker", row["EcuMake"]), ("ECU Type", row["EcuType"]),
             ("Connection", row["Connection"]),
-            ("Driver", row["DrvFile"]),
+            ("Driver", f"{os.path.splitext(row['DrvFile'])[0]} (DLL)"),
             ("Read", "yes" if row["Read"] else "no"),
             ("Write", "yes" if row["Write"] else "no"),
             ("Auto Checksum", "yes" if row["AutoChecksum"] else "no"),
@@ -1010,7 +1010,8 @@ class HostUI:
         db_pairs = [
             ("Make", row["Make"]), ("Model", row["Model"]), ("Engine", row["Engine"]),
             ("ECU Maker", row["EcuMake"]), ("ECU Type", row["EcuType"]),
-            ("Connection", row["Connection"]), ("Driver", f"{row['DrvFile']} (python)"),
+            ("Connection", row["Connection"]),
+            ("Driver", f"{os.path.splitext(row['DrvFile'])[0]} (python)"),
             ("Read", "yes" if row["Read"] else "no"),
             ("Write", "yes" if row["Write"] else "no"),
             ("Auto Checksum", "yes" if row["AutoChecksum"] else "no"),
@@ -1023,7 +1024,7 @@ class HostUI:
             return
         self._log(f"[host] python identify: {row['Make']} {row['Model']} {row['EcuType']} ({drv.id})")
         try:
-            info = drv.identify(self.cable)
+            info = drv.identify(self.cable, row["Make"])
         except Exception as e:                           # noqa: BLE001 - surface to UI
             self._err(f"[host] identify failed: {e!r}")
             return

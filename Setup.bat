@@ -8,6 +8,8 @@ REM Drives\Ap*.Drv -> openmpps\cable\dll
 REM Drives\* -> openmpps\ecu\dll
 REM Database\* -> openmpps
 REM Overwrite any existing files automatically
+REM Also clone the Wal33D dtc-database (GitHub, MIT) into ecu\DtcCodes\dtc-database
+REM for generic/manufacturer DTC descriptions (the Python drivers read its text files).
 
 REM Re-launch ourselves once with stderr silenced, so benign Windows "Access is
 REM denied" probing messages (empty card-reader roots, ACL'd folders) don't clutter
@@ -89,6 +91,19 @@ if exist "%SRC%\DtcCodes\" (
     copy /y "%SRC%\DtcCodes\*.ini" "%D_DTC%\" >nul && echo   done.
 ) else (
     echo WARNING: no DtcCodes folder in the MPPS installation - DTCs will show without descriptions.
+)
+
+REM DTC code descriptions from the Wal33D dtc-database (MIT), pinned as a git submodule
+REM at ecu\DtcCodes\dtc-database (see .gitmodules). A plain 'git clone' of openmpps leaves
+REM it empty, so initialise/update it here; the Python drivers use its client + SQLite db.
+REM Optional: skipped with a warning if git is missing (DTCs then show without descriptions).
+echo.
+echo Updating DTC code submodule -^>  ecu\DtcCodes\dtc-database
+where git >nul 2>&1
+if errorlevel 1 (
+    echo WARNING: 'git' not on PATH - skipping DTC database submodule ^(DTC descriptions^).
+) else (
+    git -C "%ROOT%" submodule update --init --recursive ecu/DtcCodes/dtc-database && echo   done. || echo WARNING: DTC database submodule init failed ^(network/git error^) - DTCs will show without descriptions.
 )
 
 REM Which UI options each ECU driver really uses (static scan of the unpacked

@@ -1,5 +1,6 @@
 """
 uds.py - a small UDS (ISO 14229) client for the ECU drivers.
+Also implements the extra KWP2000 (ISO 14230) services.
 
 The standard, well-behaved services go through udsoncan.Client (which rides on our
 cable-agnostic CableConnection, so it works over any cable). The few places an ECU
@@ -9,11 +10,15 @@ fighting udsoncan's (correct) assumptions:
   * SecurityAccess - F011 uses request-seed sub-function 0x62 and send-key 0x63, the
     reverse of the usual odd-seed/even-key parity, so udsoncan would normalise the
     sub-functions to the wrong values. We build the two 27 requests directly.
-  * ReadDataByIdentifier - the ident DIDs are manufacturer-specific with no codec;
-    we just want the raw bytes, so we read them at the message level too.
+  * ReadDataByIdentifier / ReadECUIdentification - the ident DIDs are manufacturer-
+    specific with no codec; we just want the raw bytes, so we read them at the message
+    level too (read_ident, which also covers the KWP 1A form - see below).
 
-Everything else (DiagnosticSessionControl, TesterPresent, and any future standard
-service) should be added as a thin pass-through to udsoncan.Client.
+udsoncan is UDS-only, so every KWP2000 service (bare 3E, 1A, 18/14) is handled here at
+the message level; udsoncan is used only for the genuinely-standard UDS path. A `kwp`
+flag on the client (see UdsClient) selects the dialect for the services that differ.
+Other standard services (DiagnosticSessionControl, and any future one shared by both
+specs) can be a thin pass-through to udsoncan.Client.
 """
 from __future__ import annotations
 
@@ -29,12 +34,22 @@ class UdsError(Exception):
 
 
 class UdsClient:
-    """UDS over a cable. The caller opens the diagnostic channel (cable.open_can) and
-    then drives the services here; nothing about the channel is held, so several
-    protocols can share the cable - one in use at a time."""
+    """UDS/KWP over a cable. The caller opens the diagnostic channel (cable.open_can)
+    and then drives the services here; nothing about the channel is held, so several
+    protocols can share the cable - one in use at a time.
 
-    def __init__(self, cable):
+    `kwp` selects the dialect for the two services that actually differ between the
+    UDS (ISO 14229) and KWP2000 (ISO 14230) ECUs we talk to:
+      * tester_present - UDS sends 3E 00 (udsoncan), KWP sends a bare 3E.
+      * read_ident     - UDS reads a 2-byte DID (22 <did>), KWP a 1-byte identifier
+                         (1A <id>); different positive-response SID and header length.
+    The rest (session 10, security_access 27) use the same service number in both and
+    are parameterised by the caller, so they need no branch. Default kwp=False (UDS) -
+    the Fiat 8-series (F011); the Suzuki/Opel 6-series (O006) passes kwp=True."""
+
+    def __init__(self, cable, kwp: bool = False):
         self.cable = cable
+        self.kwp = kwp
         self.conn = CableConnection(cable)
         # udsoncan.Client for the standard services; the default config raises on a
         # negative response, which is what we want (an NRC aborts the op).
@@ -49,13 +64,22 @@ class UdsClient:
             logger.addHandler(tracer.log_handler())
             self.client.logger = logger
 
-    # -- standard services, via udsoncan -----------------------------------
+    # -- standard services -------------------------------------------------
     def tester_present(self):
-        "TesterPresent (3E). Keeps the session alive / probes the ECU is answering."
+        """TesterPresent (3E). Keeps the session alive / probes the ECU is answering.
+        UDS (kwp=False): 3E 00 via udsoncan, expecting 7E 00. KWP (kwp=True): a bare
+        single-byte 3E at the message level (udsoncan is UDS-only and cannot emit the
+        bare form), expecting 7E - the older ECUs reject the UDS sub-function byte or
+        reply with a bare 7E udsoncan would not match."""
+        if self.kwp:
+            resp = self.request(b"\x3e")               # bare 3E, no sub-function
+            if resp[0] != 0x7e:
+                raise UdsError(f"TesterPresent (KWP) failed: {resp.hex()}")
+            return resp
         return self.client.tester_present()
 
     def session(self, level: int):
-        "DiagnosticSessionControl (10 <level>)."
+        "DiagnosticSessionControl (10 <level>). Same SID in UDS and KWP; via udsoncan."
         return self.client.change_session(level)
 
     # -- message-level helpers for the non-standard parts ------------------
@@ -69,13 +93,25 @@ class UdsClient:
             raise UdsError(f"no response to {bytes(payload).hex()}")
         return resp
 
-    def read_ident(self, did: int) -> dict:
-        """ReadDataByIdentifier (22 <did>) -> {'did', 'data'} with the raw bytes.
-        Positive response is 62 <did_hi> <did_lo> <data...>."""
-        resp = self.request(bytes((0x22, (did >> 8) & 0xFF, did & 0xFF)))
+    def read_ident(self, ident: int) -> dict:
+        """Read one manufacturer identifier -> {'ident', 'data'} with the raw bytes
+        (the ident DIDs have no standard codec; the caller parses the bytes). One method,
+        two dialects on the `kwp` flag:
+          * UDS (kwp=False): ReadDataByIdentifier, 22 <did_hi> <did_lo>; positive
+            response 62 <did_hi> <did_lo> <data...> - strip the 3-byte echo.
+          * KWP (kwp=True):  ReadECUIdentification, 1A <id>; positive response
+            5A <id> <data...> - strip the 2-byte echo. The older one-byte identify
+            service used by the Opel/GM/Suzuki Marelli 6-series.
+        `ident` is a 2-byte DID (e.g. 0xF1A0) for UDS or a 1-byte id (e.g. 0x90) for KWP."""
+        if self.kwp:
+            resp = self.request(bytes((0x1A, ident & 0xFF)))
+            if resp[0] != 0x5A:
+                raise UdsError(f"ReadEcuIdent 1A {ident:#04x} failed: {resp.hex()}")
+            return {"ident": ident, "data": resp[2:]}
+        resp = self.request(bytes((0x22, (ident >> 8) & 0xFF, ident & 0xFF)))
         if resp[0] != 0x62:
-            raise UdsError(f"ReadDID {did:#06x} failed: {resp.hex()}")
-        return {"did": did, "data": resp[3:]}
+            raise UdsError(f"ReadDID {ident:#06x} failed: {resp.hex()}")
+        return {"ident": ident, "data": resp[3:]}
 
     def security_access(self, level: int, key_fn) -> bool:
         """SecurityAccess seed/key. Request seed with sub-function `level` (F011:
