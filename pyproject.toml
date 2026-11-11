@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmpps"
-version = "0.3.1"
+version = "0.4.0"
 requires-python = ">=3.12"
 authors = [
   {name = "Richard Case", email = "racitup0@gmail.com"},
