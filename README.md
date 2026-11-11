@@ -11,6 +11,8 @@ A framework that lets you use and build upon your existing MPPS tool.
 - Supports UDS, ISTO-TP, VW TP 2.0 and KWP2000
 - File checksums
 - Supports V18 and V22 style MPPS cables
+- Read/Clear DTCs
+- Read DIDs
 
 ### Disclaimer
 
@@ -21,13 +23,11 @@ Use at your own risk.
 
 ### TODO
 
-- Read/Clear DTCs
-- Decodes using OpenDBC data format definitions
-- Automatically Scan and Characterise new ECUs
 - Port all ECU routines to python
+- Automatically Scan and Characterise new ECUs
 - Extract the Cable bootloader code
+- Decodes using OpenDBC data format definitions
 - Create and save new DBCs to OpenDBC
-- Read DIDs
 - I/O Control
 - Data Graphing
 
@@ -52,7 +52,9 @@ Use at your own risk.
 
 ### OpenMPPS Python
 
-None yet
+| Driver Name | Identify | Read | Write |
+|---|---|---|---|
+| F011 | :white_check_mark: Yes | :white_check_mark: Yes | :x: No |
 
 ### MPPS V18 DLLs
 
