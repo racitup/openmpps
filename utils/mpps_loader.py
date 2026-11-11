@@ -693,7 +693,7 @@ if __name__ == "__main__":
     F011 = r"C:\Users\User\Documents\MPPS V18\RE MPPS V18\decrypted\F011.dll"
     print(f"=== loading {os.path.basename(F011)} with canned ECU_DLL_IO, no UI ===")
     render_cb = lambda rows, level: print(rows[0])   # print everything (verbose demo)
-    from ..protocol.decode import CanDecoder         # canned IO never decodes CAN, but required
+    from ..diagnostics.decode import CanDecoder         # canned IO never decodes CAN, but required
     tracer = Tracer(render_cb, CanDecoder)
     ecu = load_ecu_dll(F011, ECU_DLL_IO(), tracer=tracer)
     print(f"  exports: {', '.join(sorted(ecu.exports))}")

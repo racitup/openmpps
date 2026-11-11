@@ -1,0 +1,22 @@
+# Line-ending policy for the repo. Pinning it here makes line endings deterministic
+# regardless of each machine's core.autocrlf, and silences Git's "LF will be replaced
+# by CRLF" warnings on Windows. Text is normalized to LF in the repo AND the working
+# tree; binaries are marked so Git never alters their bytes or diffs them as text.
+
+* text=auto eol=lf
+
+# Windows batch files must stay CRLF - cmd.exe can mishandle LF-only scripts
+# (labels / goto, trailing-line parsing).
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# Binary / byte-exact artifacts: never convert line endings, never text-diff.
+# Most are gitignored (firmware images, DLLs, drivers), but pin them so an
+# accidental `git add` can't corrupt a flash image or loader blob.
+*.Bin   binary
+*.bin   binary
+*.dll   binary
+*.Drv   binary
+*.pdb   binary
+*.lib   binary
+*.png   binary

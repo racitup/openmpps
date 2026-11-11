@@ -12,12 +12,13 @@ The render callback takes (rows, level); the owner (the UI) decides what to show
 """
 from __future__ import annotations
 
+import logging
 from enum import IntEnum
 from typing import Callable, TYPE_CHECKING
 
 if TYPE_CHECKING:                   # type hints only - avoids import cycles / heavy imports
     from ..cable.cable import CANTransportMode
-    from ..protocol.decode import CanDecoder
+    from ..diagnostics.decode import CanDecoder
 
 class TraceLevel(IntEnum):
     """Verbosity, lowest first. A message is traced when its level <= the
@@ -47,6 +48,28 @@ class Tracer:
     def string(self, text: str, level: TraceLevel = TraceLevel.ERROR) -> None:
         if level <= self.level:
             self.render([text], level)
+
+    def log_handler(self) -> logging.Handler:
+        """A stdlib logging.Handler that renders records into this trace. Libraries
+        that report through Python logging (e.g. udsoncan, which logs timeouts and
+        negative responses at ERROR) would otherwise print to stderr; attach this to
+        their logger to keep those lines in the trace instead."""
+        return _TracerLogHandler(self)
+
+
+class _TracerLogHandler(logging.Handler):
+    "Bridges stdlib log records into a Tracer (WARNING+ -> ERROR row, else DEBUG)."
+
+    def __init__(self, tracer: Tracer) -> None:
+        super().__init__()
+        self._tracer = tracer
+
+    def emit(self, record: logging.LogRecord) -> None:
+        level = TraceLevel.ERROR if record.levelno >= logging.WARNING else TraceLevel.DEBUG
+        try:
+            self._tracer.string(self.format(record), level)
+        except Exception:
+            self.handleError(record)
 
     # ------------------------------------------------------------- CAN decode
     @property

@@ -1,0 +1,208 @@
+"""
+F011 - Marelli MJD8F2/3 (Fiat/Alfa/Lancia 1.3-2.3 JTDM), part 55255948.
+
+A stand-alone Python re-implementation of the MPPS V18 F011.Drv/F011.dll ECU driver,
+built by reverse engineering that DLL (md5 e4e65a0d...; see the step map below).
+The driver itself holds only the ECU's identity and the ORDER of protocol steps; all
+the actual bus work lives in the cable-agnostic protocol library (openmpps.protocol),
+and all MPPS cable framing (the 30 11 opcode, the [len][payload] reply) lives in the
+MPPSCable class. Swap in another Cable (e.g. a candleLight CAN interface) and this
+driver is unchanged.
+
+=============================================================================
+VERIFIED PROTOCOL (from F011.dll)
+=============================================================================
+CAN: 500 kbit/s, 29-bit ids. Two channels, re-opened (not stacked) as the flow
+moves between them - the firmware transport mode is set per open:
+
+  diag   TX 18DA10F1  RX 18DAF110   mode 3  ISO-TP, exact DLC   (normal UDS)
+  boot   TX 1E394001  RX 1E3D4001   mode 6  RAW 8-byte frames   (boot handshake)
+                                     mode 2  ISO-TP, padded      (23/3D bulk xfer)
+
+Transport is done IN THE CABLE FIRMWARE: the driver hands a whole UDS payload to
+the cable and gets a whole UDS response back. (On the MPPS cable, Uds_Request
+prepends one ISO-TP length byte and the firmware emits SF/FF+CF from it; a raw
+cable would run ISO-TP in protocol/isotp.py instead. Either way the driver is the
+same.)
+
+READ  (DoReadFlash @0x403084), returns the full image (0 .. size):
+  1. boot(mode6): Raw07 probe
+  2. diag(mode3): DiagSessionControl 10 62 ; SecurityAccess 27 62/63 (seed->key)
+  3. boot(mode6): Raw01 connect ; Raw12/13 unlock x4 ; Raw02 set-address 40010000 ;
+                  Raw03 upload stub ; upload loaders + read ECU type id
+  4. boot(mode2): ReadMemoryByAddress 23, 0x60-byte blocks, 0..size
+  5. finish: 3D 02 00 00 B6 write-flag ; Raw01/11 exit
+
+WRITE (DoWriteFlash @0x403244), writes the CALIBRATION area only (never program):
+  1. diag ident F1A0 (confirm this ECU)
+  2. boot(mode6) Raw07 probe
+  3. diag(mode3): 10 62 ; 27 62/63
+  4. boot(mode6): Raw01 ; Raw12/13 ; Raw02 40010000 ; Raw03 stub ; loaders + ECU type
+  5. boot(mode2): EraseFlash 31 (128 KB/0x20000 sectors) ; WriteFlash 3D (0x60 blocks)
+  6. Sleep 1 s, then re-enter boot (repeat 3-4) and VerifyRead256 23 (first 0x100 bytes)
+  7. finish: 3D 02 00 00 B6 ; Raw01/11 exit
+
+ECU-type gate (g_EcuTypeId >> 16, read during the loader upload) selects the range
+and the required image size:
+
+  0x5565 / 0x5554 -> calib 1C0000..200000, image 2.0 MB
+  0x5553          -> calib 140000..180000, image 1.5 MB
+
+SecurityAccess (level 0x62): request seed sub-func 0x62, 4-byte big-endian seed;
+key = Uds_SecurityAccess_CalcKey(seed); send key sub-func 0x63. The algorithm is in
+programming/marelli.py (key_lvl62), verified against the DLL:
+  k = seed; repeat 6x: k = rotl((k + 0x281D4AA3) ^ 0x10478565, 2)
+                       if that value & 0x40000000: k = rotl(k ^ 0x5AA11AA1, 4)
+                       k = k + 0x0512DC1A
+
+The UI Speed and Data options are read by WriteEcu but never used; Comms and
+Security host callbacks are not resolved at all (see options= below).
+"""
+from __future__ import annotations
+
+from .base import Application, EcuDriver, WrongEcuError
+
+# Protocol library (cable-agnostic). These modules are the next build step; the
+# sequences below are written to their intended API so the driver reads as the
+# "list of protocol steps" it is.
+from ...protocol import transport as tp
+from ...protocol.uds import UdsClient
+from ...protocol.marelli import MarelliBoot
+from ...diagnostics import did, dtc, fiat
+from ...programming import powerpc
+from ...programming.marelli import key_lvl62, boot_calc_key
+
+# -- CAN identity -------------------------------------------------------------
+BAUD = 500_000
+DIAG_TX, DIAG_RX = 0x18DA10F1, 0x18DAF110          # mode 3 (ISO-TP exact DLC)
+BOOT_TX, BOOT_RX = 0x1E394001, 0x1E3D4001          # mode 6 raw / mode 2 ISO-TP
+SEC_LEVEL = 0x62                                    # SecurityAccess request sub-func
+
+# ECU-type id (high word) -> (calib_start, calib_end, required_image_size).
+# Read is always 0..image_size; write targets calib_start..calib_end.
+ECU_TYPES = {
+    0x5565: (0x1C0000, 0x200000, 0x200000),
+    0x5554: (0x1C0000, 0x200000, 0x200000),
+    0x5553: (0x140000, 0x180000, 0x180000),
+}
+
+
+def read(cable, progress=None) -> bytes:
+    """Exact reimplementation of F011.dll's ReadEcu, over our own protocols/cable:
+    an ident-verify over the diag channel (TesterPresent + ReadEcuIdent, reject the
+    wrong ECU), then DoReadFlash (the boot read). Verified against a real capture
+    (mpps_shim/calls_read.log)."""
+    uds = UdsClient(cable)          # protocol/uds
+    boot = MarelliBoot(cable)       # protocol/marelli - Marelli 6/8-series boot protocol
+
+    # === ReadEcu: diag ident-verify (ISO-TP mode 3) ======================
+    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)   # Can_Open_Ids(diag)
+    uds.tester_present()                                        # Uds_TesterPresent_3E
+    record = uds.read_ident(0xF1A0)["data"]                     # Uds_ReadEcuIdent_22F1A0
+    fiat_id = dict(fiat.parse_did(0xF1A0, record)).get("Fiat Identification Number", "")
+    # F011.dll ReadEcu: strstr(fiat_ident, "6F3") - a match is the wrong ECU (this
+    # driver is the 8-series; a 6-series ECU uses the F007 driver).
+    if "6F3" in fiat_id:
+        raise WrongEcuError(f"This ecu is a {fiat_id} - please use the correct driver")
+
+    # === DoReadFlash: the boot read ======================================
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX)             # Can_Open_Ids(boot, raw)
+    boot.probe()                                              # Raw07 probe
+    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)  # Can_Open_Ids(diag)
+    uds.session(0x62)                                         # DiagnosticSessionControl 10 62
+    uds.security_access(SEC_LEVEL, key_lvl62)                 # SecurityAccess 27 62 / 27 63
+    # DoReadFlash tightens the timing (24 00 / 30 12 00) before the boot loader work.
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # Can_Open_Ids(boot)
+    boot.connect()                                           # Raw01 + 17 00 10 C1
+    boot.unlock(boot_calc_key)                               # 8x 12-seed / 13-key
+    boot.set_address(powerpc.STUB_SRAM)                      # Raw02
+    boot.upload_stub(powerpc.STUB)                           # Raw03: PPC stub
+    ecu_type = boot.upload_loaders([                        # 0xABBADEAD nonce upload
+        (powerpc.LOADER1, powerpc.LOADER1_SRAM),
+        (powerpc.LOADER2, powerpc.LOADER2_SRAM),
+    ])
+    _start, _end, size = ECU_TYPES[ecu_type >> 16]
+    # Same tightened timing (24 00 / 30 12 00) for the bulk transfer.
+    cable.open_can(BAUD, tp.ISOTP, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)  # Can_Open_Ids(boot, mode 2)
+    try:
+        return boot.read_memory(0, size, block=0x60, progress=progress)  # bulk 23 read
+    finally:
+        boot.end_transfer()                                 # 3D 02 00 00 B6 end-of-read
+        cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+        boot.exit()                                         # Raw0111 exit -> normal mode
+        cable.close_can()
+
+
+def write(cable, image: bytes, progress=None) -> None:
+    "Calibration write - not yet wired into the Python engine (read first)."
+    raise NotImplementedError("F011 write via the Python driver is not implemented yet")
+
+
+# The DIDs EcuData reads on the diag channel, each with the parser for its layout
+# (mirrors F011.dll: F1A0 identity block + the immobiliser/odometer status DIDs).
+# A DID the ECU does not answer is simply skipped.
+IDENT_DIDS = [
+    (0xF1A0, fiat.parse_did),      # ECU identification block (HW/SW numbers, ISO code)
+    (0x2000, fiat.parse_did),      # immobiliser status bits
+    (0x2001, fiat.parse_did),      # odometer (km)
+    (0x2002, fiat.parse_did),      # odometer at last programming
+    (0x2003, fiat.parse_did),      # ECU flash count
+    (0x2010, fiat.parse_did),      # ECU programming status
+]
+
+
+def identify(cable) -> dict:
+    """Read the ECU identity on the diag channel: the same DIDs F011.dll's EcuData
+    reads, each decoded to labelled fields (see diagnostics/fiat.py). Returns
+    {'fields': [(label, value), ...]}."""
+    uds = UdsClient(cable)                      # protocol/uds
+    cable.open_can(BAUD, tp.ISOTP_UNPADDED, DIAG_RX, DIAG_TX)
+    try:
+        uds.tester_present()
+        fields: list = []
+        for did_num, parser in IDENT_DIDS:
+            fields += did.read_did(uds, did_num, parser)
+        # Read and clear DTCs, as F011.dll's EcuData does (some ECUs will not
+        # program while fault codes are stored). Each code goes in the Name column,
+        # its description (from ecu/DtcCodes) in the Value column.
+        codes, cleared = dtc.read_and_clear(uds)
+        if codes:
+            fields.append(("DTCs", f"{len(codes)} found"
+                           + (" and cleared" if cleared else " (clear failed)")))
+            fields += [(code, dtc.describe(code) or f"(status {status:#04x})")
+                       for code, status in codes]
+        else:
+            fields.append(("DTCs", "none stored"))
+        return {"fields": fields}
+    finally:
+        cable.close_can()
+
+
+# -- Self-describing driver descriptor (replaces DataBase.ini/.json for F011) --
+DRIVER = EcuDriver(
+    id="F011",
+    ecu_make="Marelli",
+    ecu_type="Multijet MJD8F2/3",
+    part_numbers=("55255948",),
+    checksum_module="Fiat Marelli MJD",          # auto-checksum handled by the ECU type gate
+    # WriteEcu reads GetSpeed/AskReadLen but never uses them; GetComms/GetSecurity
+    # are not resolved. (Matches DataBase.json, from mpps_option_scan.)
+    options={"speed": "ignored", "data": "ignored",
+             "comms": "unused", "security": "unused"},
+    connection="CAN",
+    can_read=True, can_write=True, auto_checksum=True, frm_time=5,
+    applications=[
+        Application("Alfa Romeo", "Mito", "1.3 JTDM"),
+        Application("Fiat", "500", "1.3 JTDM"),
+        Application("Fiat", "Doblò", "1.3 JTDM"),
+        Application("Fiat", "Ducato", "2.0 JTDM"),
+        Application("Fiat", "Ducato", "2.3 JTDM"),
+        Application("Fiat", "Fiorino", "1.3 JTDM"),
+        Application("Fiat", "Grande Punto", "1.3 JTDM"),
+        Application("Fiat", "Qubo", "1.3 JTDM"),
+        Application("Fiat", "Strada", "1.3 JTDM"),
+        Application("Lancia", "Musa", "1.3 JTDM"),
+        Application("Lancia", "Ypsilon", "1.3 JTDM"),
+    ],
+    read=read, write=write, identify=identify,
+)

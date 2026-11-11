@@ -62,6 +62,7 @@ if __package__:
     from ..utils.mpps_database import MppsDatabase
     from ..cable.cable import Cable
     from ..cable.mpps_cable import MPPSCable
+    from ..ecu.python import base as py_drivers
 else:
     # run directly as a script (no package context): put the openmpps parent on
     # sys.path and import by absolute package name instead.
@@ -72,6 +73,7 @@ else:
     from openmpps.utils.mpps_database import MppsDatabase
     from openmpps.cable.cable import Cable
     from openmpps.cable.mpps_cable import MPPSCable
+    from openmpps.ecu.python import base as py_drivers
 
 # Fixed dropdown choices.
 CABLES: dict[str, type[Cable]] = {"MPPS Cable": MPPSCable}
@@ -328,6 +330,10 @@ class HostUI:
         self.ecu_dll_dir = os.path.join(_PKG_ROOT, "ecu", "dll")
         self.db = MppsDatabase(os.path.join(_PKG_ROOT, "DataBase.ini"))
         self.driver_options = _load_driver_options(os.path.join(_PKG_ROOT, "DataBase.json"))
+        # Driver source: the MPPS DLL set (self.db / DataBase.json) or the stand-alone
+        # Python drivers (ecu/python, which carry their own rows + option support).
+        # _py_cache holds the discovered {id: EcuDriver} while Python is selected.
+        self._py_cache: Optional[dict] = None
         self._ecu_by_label: dict[str, dict] = {}
         self._timer_running = False
         self._timer_job: Optional[str] = None
@@ -377,6 +383,7 @@ class HostUI:
         top.pack(side="top", fill="x")
 
         self.var_cable = tk.StringVar(value="MPPS Cable")
+        self.var_source = tk.StringVar(value="MPPS (DLL)")
         self.var_make = tk.StringVar()
         self.var_model = tk.StringVar()
         self.var_ecumake = tk.StringVar()
@@ -410,6 +417,19 @@ class HostUI:
                             self._on_cable_change, width=16)
         ttk.Checkbutton(cable_grp, text="Check Voltage", variable=self.var_check_voltage)\
             .grid(row=1, column=0, columnspan=2, sticky="w", padx=6, pady=2)
+
+        # ---- Driver source over Trace, below Cable -------------------
+        driver_grp = ttk.LabelFrame(left_col, text="Driver", padding=4)
+        driver_grp.pack(side="top", fill="x", pady=(6, 0))
+        ttk.Label(driver_grp, text="Source").grid(row=0, column=0, sticky="w", padx=(6, 2), pady=2)
+        self.cb_source = ttk.Combobox(driver_grp, textvariable=self.var_source,
+                                      values=["MPPS (DLL)", "Python"], state="readonly", width=12)
+        self.cb_source.grid(row=0, column=1, sticky="w", padx=2, pady=2)
+        self.cb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_change())
+        ToolTip(self.cb_source,
+                "Where ECU drivers come from. 'MPPS (DLL)' uses the unpacked MPPS "
+                "driver DLLs and DataBase.ini. 'Python' uses the stand-alone "
+                "reverse-engineered drivers in ecu/python (no database needed).")
 
         trace_grp = ttk.LabelFrame(left_col, text="Trace", padding=4)
         trace_grp.pack(side="top", fill="x", pady=(6, 0))
@@ -564,9 +584,53 @@ class HostUI:
         setattr(self, "var_" + attr, var)
         return default
 
+    # ------------------------------------------------- driver source
+    # These return the catalogue for the selected source (MPPS DLL set or the
+    # stand-alone Python drivers), so the make/model/ECU pickers and the option
+    # greying work the same for both. See ecu/python/base.py.
+    def _py_mode(self) -> bool:
+        return self.var_source.get().startswith("Python")
+
+    def _py_registry(self) -> dict:
+        "Discovered {id: EcuDriver}, cached; load errors are logged once."
+        if self._py_cache is None:
+            self._py_cache = py_drivers.discover()
+            for name, err in py_drivers.load_errors.items():
+                self._err(f"[host] python driver '{name}' failed to load: {err!r}")
+        return self._py_cache
+
+    def _rows(self) -> list[dict]:
+        if self._py_mode():
+            return [r for d in self._py_registry().values() for r in d.rows()]
+        return self.db.rows
+
+    def _makes(self):
+        if self._py_mode():
+            return {r["Make"] for r in self._rows()}
+        return self.db.makes()
+
+    def _models(self, make: str):
+        if self._py_mode():
+            return {r["Model"] for r in self._rows() if r["Make"] == make}
+        return self.db.models(make)
+
+    def _options_map(self) -> dict:
+        if self._py_mode():
+            return {d.id: {"options": dict(d.options)} for d in self._py_registry().values()}
+        return self.driver_options
+
+    def _on_source_change(self) -> None:
+        self._py_cache = None               # force re-discovery of the Python drivers
+        self.var_make.set("")
+        self.var_model.set("")
+        self.cb_model["values"] = []
+        self._refresh_makes()
+        self._reset_filters()               # clears ECU-maker/network/protocol + ECU list
+        self._log(f"[host] driver source: {self.var_source.get()}")
+
     # ------------------------------------------------------- filtering
     def _refresh_makes(self) -> None:
-        self.cb_make["values"] = sorted(self.db.makes())
+        self.cb_make["values"] = sorted(self._makes())
 
     def _on_cable_change(self) -> None:
         self._release_cable()        # re-instantiated lazily on the next operation
@@ -582,7 +646,7 @@ class HostUI:
         self._save_settings()
 
     def _on_make_change(self) -> None:
-        self.cb_model["values"] = sorted(self.db.models(self.var_make.get()))
+        self.cb_model["values"] = sorted(self._models(self.var_make.get()))
         self.var_model.set("")
         self._reset_filters()
 
@@ -603,7 +667,7 @@ class HostUI:
         a Connection column: UDS ECUs (marked 'UDS') run over CAN, and UDS is the
         only protocol it marks. ECUs listed for both buses ('K-Line/CAN' etc.)
         match either Network choice."""
-        rows = self.db.rows
+        rows = self._rows()
         if self.var_make.get():
             rows = [r for r in rows if r["Make"] == self.var_make.get()]
         if self.var_model.get():
@@ -622,7 +686,7 @@ class HostUI:
     def _on_filter_change(self) -> None:
         # ECU-maker options follow make/model; ECU options follow all filters.
         # Both lists start with a blank entry (= no filter / no ECU selected).
-        mm = self.db.rows
+        mm = self._rows()
         if self.var_make.get():
             mm = [r for r in mm if r["Make"] == self.var_make.get()]
         if self.var_model.get():
@@ -745,7 +809,12 @@ class HostUI:
                               f"(need > 10 V)")
                     return
                 if op == "identify":
-                    self._identify(row)
+                    if self._py_mode():
+                        self._py_identify(row)
+                    else:
+                        self._identify(row)
+                elif self._py_mode():
+                    power_cycle_prompt = self._py_run(row, op)
                 else:
                     if not self._load_selected(row):
                         return
@@ -924,6 +993,107 @@ class HostUI:
         self._log(f"[host] EcuData() -> {rc:#x}: Read {'enabled' if can_read else 'disabled'}, "
                   f"Write {'enabled' if can_write else 'disabled'} (from {source})")
 
+    # ------------------------------------------------ python driver ops
+    def _py_driver(self, row: dict):
+        "The stand-alone Python driver for this row (by id), or None."
+        return self._py_registry().get(os.path.splitext(row["DrvFile"])[0])
+
+    def _py_progress(self, done: int, total: int) -> None:
+        "Progress callback for the Python read/write (runs on the op worker thread)."
+        pct = int(done * 100 / total) if total else 0
+        self.root.after(0, lambda: (self.prog.configure(value=pct),
+                                    self.lbl_pct.configure(text=f"{pct}%")))
+
+    def _py_identify(self, row: dict) -> None:
+        "Identify via the Python driver: DB-style panel, then a live ReadDID F1A0."
+        # DB-derived identity, shown immediately; the live read appends to it below.
+        db_pairs = [
+            ("Make", row["Make"]), ("Model", row["Model"]), ("Engine", row["Engine"]),
+            ("ECU Maker", row["EcuMake"]), ("ECU Type", row["EcuType"]),
+            ("Connection", row["Connection"]), ("Driver", f"{row['DrvFile']} (python)"),
+            ("Read", "yes" if row["Read"] else "no"),
+            ("Write", "yes" if row["Write"] else "no"),
+            ("Auto Checksum", "yes" if row["AutoChecksum"] else "no"),
+            ("Note", row["Note"]),
+        ]
+        self.set_identity(db_pairs)
+        drv = self._py_driver(row)
+        if drv is None or drv.identify is None:
+            self._err(f"[host] no python identify for {row['DrvFile']}")
+            return
+        self._log(f"[host] python identify: {row['Make']} {row['Model']} {row['EcuType']} ({drv.id})")
+        try:
+            info = drv.identify(self.cable)
+        except Exception as e:                           # noqa: BLE001 - surface to UI
+            self._err(f"[host] identify failed: {e!r}")
+            return
+        # Each live field is a (Name, Value) pair -> its own row in the Name/Value
+        # panel (DIDs: field name + value; DTCs: code + description).
+        fields = info.get("fields") or []
+        self.set_identity(db_pairs + list(fields))
+        self._log(f"[host] identify: {len(fields)} field(s) from {drv.id}")
+        self._allowed_ops = {"read": bool(drv.can_read), "write": bool(drv.can_write)}
+        self._apply_allowed_ops()
+
+    def _py_run(self, row: dict, op: str) -> bool:
+        """Read / Write via the Python driver. Returns True iff a Write succeeded
+        (so _run_op shows the power-cycle prompt, as for the DLL path)."""
+        drv = self._py_driver(row)
+        if drv is None:
+            self._err(f"[host] no python driver for {row['DrvFile']}")
+            return False
+        if op == "ReadEcu":
+            if drv.read is None:
+                self._err(f"[host] {drv.id}: python read not available")
+                return False
+            self._log(f"[host] python read() ...")
+            self.start_timer()
+            try:
+                image = drv.read(self.cable, progress=self._py_progress)
+            except Exception as e:                       # noqa: BLE001
+                self._err(f"[host] read failed: {e!r}")
+                return False
+            finally:
+                self.stop_timer()
+            # Suggest a filename like the DLL: Make_EcuMaker_EcuType_<part>_org.Bin.
+            part = drv.part_numbers[0] if drv.part_numbers else drv.id
+            suggested = self._read_file_name(part + ".Bin")
+            path = self._ui_sync(lambda: filedialog.asksaveasfilename(
+                title="Save flash image", initialdir=_firmware_dir(), initialfile=suggested,
+                defaultextension=".Bin", filetypes=[("Flash image", "*.Bin"), ("All", "*.*")]))
+            if path:
+                with open(path, "wb") as f:
+                    f.write(image)
+                self._log(f"[host] read OK: {len(image)} bytes -> {path}")
+            else:
+                self._log(f"[host] read OK: {len(image)} bytes (not saved)")
+            return False
+        if op == "WriteEcu":
+            if drv.write is None:
+                self._err(f"[host] {drv.id}: python write not available")
+                return False
+            path = self._ui_sync(lambda: filedialog.askopenfilename(
+                title="Flash image to write", initialdir=_firmware_dir(),
+                filetypes=[("Flash image", "*.Bin"), ("All", "*.*")]))
+            if not path:
+                self._log("[host] write cancelled (no file)")
+                return False
+            with open(path, "rb") as f:
+                image = f.read()
+            self._log(f"[host] python write() <- {path} ({len(image)} bytes) ...")
+            self.start_timer()
+            try:
+                drv.write(self.cable, image, progress=self._py_progress)
+            except Exception as e:                       # noqa: BLE001
+                self._err(f"[host] write failed: {e!r}")
+                return False
+            finally:
+                self.stop_timer()
+            self._log("[host] write OK")
+            return True
+        self._err(f"[host] python driver has no op '{op}'")
+        return False
+
     # ------------------------------------------------------- trace / status
     def render_trace(self, row: list, level: TraceLevel = TraceLevel.ERROR) -> None:
         """Tracer render callback: queue one list-of-strings as a trace table row,
@@ -1083,7 +1253,7 @@ class HostUI:
         leaves everything enabled."""
         row = self._selected_row()
         stem = os.path.splitext(row["DrvFile"])[0] if row else None
-        support = self.driver_options.get(stem, {}).get("options") if stem else None
+        support = self._options_map().get(stem, {}).get("options") if stem else None
         for attr, option in OPTION_KEYS.items():
             used = support is None or support.get(option, "used") == "used"
             for w in self._option_controls.get(attr, ()):
@@ -1093,7 +1263,7 @@ class HostUI:
         """Note in the trace which options the selected driver ignores."""
         row = self._selected_row()
         stem = os.path.splitext(row["DrvFile"])[0] if row else None
-        support = self.driver_options.get(stem, {}).get("options") if stem else None
+        support = self._options_map().get(stem, {}).get("options") if stem else None
         if support:
             ignored = [OPTION_NAMES[o] for o in OPTION_KEYS.values() if support.get(o) != "used"]
             if ignored:

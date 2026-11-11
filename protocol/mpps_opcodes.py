@@ -5,7 +5,7 @@ payload.
 These are host->cable COMMANDS sent over USB, NOT vehicle-bus frames. The cable's
 MCU parses the opcode and performs the bus action; the CAN arbitration id and the
 ISO-TP framing are the firmware's job. This table is the single source of truth for
-opcode identity - used by protocol/mpps_decode.py.
+opcode identity - used by diagnostics/mpps_decode.py.
 
 Source of truth: the cable's own application firmware, AmtFlash 1.08.21 (Ap02,
 dev_type 0x55), reversed in Ghidra (cable/firmware/). Dispatcher Cmd_Dispatch_20to30

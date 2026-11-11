@@ -37,11 +37,11 @@ from __future__ import annotations
 from typing import Optional, TYPE_CHECKING
 
 from .decode import CanDecoder, TraceRow
-from . import mpps_opcodes as opcodes
-from .transport import CANTransport
+from ..protocol import mpps_opcodes as opcodes
+from ..protocol.transport import CANTransport
 
 if TYPE_CHECKING:
-    from .transport import CANTransportMode
+    from ..protocol.transport import CANTransportMode
 
 
 class MppsCanDecoder(CanDecoder):

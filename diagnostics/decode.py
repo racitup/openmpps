@@ -26,7 +26,7 @@ from udsoncan import Request, Response
 from . import services as svc
 
 if TYPE_CHECKING:                       # type hints only - avoids a protocol<->cable cycle
-    from .transport import CANTransportMode
+    from ..protocol.transport import CANTransportMode
 
 # One decoded trace row: (id, data_hex, direction, decode_text).
 TraceRow = tuple[str, str, str, str]

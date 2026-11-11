@@ -27,7 +27,7 @@ from ..utils.mpps_loader import LoadedDll, is_mpps_host
 from .cable import Cable, CANTransport, CANAddressing, CANTransportMode
 from ..utils.tracer import TraceLevel
 from ..utils.mpps_loader import ECU_DLL_IO
-from ..protocol.mpps_decode import MppsCanDecoder
+from ..diagnostics.mpps_decode import MppsCanDecoder
 from ..protocol import mpps_opcodes as opcodes
 
 cwd = os.path.dirname(__file__)
@@ -352,6 +352,7 @@ def unload_dll(dll):
         pass
     dll.free()                   # FreeLibrary
 
+# TODO: rename to MPPSOpFrame
 class TXCANFrame:
     """Builder for AMT cable IN-BAND command frames - the byte arrays handed to
     MPPSCable.AM_Write. Each method returns the raw command bytes
@@ -456,6 +457,10 @@ class MPPSCable(ECU_DLL_IO, Cable):
         # send wait (see _read_ack) and only a replug recovers it.
         self.unresponsive = False
         self.last_channel = None     # "CAN" / "KLine": the last channel a driver opened
+        # The transport of the currently open CAN channel (set by open_can). read()/
+        # write() frame per this: the firmware does the segmentation, so we only add
+        # the 30 11 opcode and, for ISO-TP, the leading length byte.
+        self._transport: CANTransportMode | None = None
         self._load()
 
 
@@ -467,7 +472,9 @@ class MPPSCable(ECU_DLL_IO, Cable):
         tpMode: CANTransportMode,
         rx_id: int,         # RX arbitration id (id we receive on, 11/29 bit)
         tx_id: int,         # TX arbitration id (id we send on, 11/29 bit)
-    ) -> bool:
+        delay: int = 0x0A,          # post-open SetDelay (24 xx) - firmware send timer
+        cf_separation: int = 0x02,  # consecutive-frame separation (30 12 xx)
+    ) -> None:
         mode = _mpps_mode(tpMode)      # ValueError if the firmware has no such mode
 
         customBtr = 0
@@ -501,7 +508,7 @@ class MPPSCable(ECU_DLL_IO, Cable):
         # idMode: 29-bit ids need 1, 11-bit need 0 (matches what the ECU drivers
         # pass). The transport mode goes in byte 23 (`mode`); cfg_b22 stays 0.
         id_mode = 1 if (rx_id > 0x7FF or tx_id > 0x7FF) else 0
-        return self.AM_OpenCan(
+        if not self.AM_OpenCan(
             rx_id = rx_id,
             tx_id = tx_id,
             bitrateIndex = bitrateIndex,
@@ -509,7 +516,14 @@ class MPPSCable(ECU_DLL_IO, Cable):
             idMode = id_mode,
             cfg_b22 = 0,
             mode = mode,
-        )
+        ):
+            raise RuntimeError(
+                f"open CAN failed (rx={rx_id:#x} tx={tx_id:#x} {tpMode}, {baud} bps)")
+        self._transport = tpMode         # read()/write() frame per this
+        # Can_Open_Ids follows the open with SetDelay (24 xx) then the consecutive-
+        # frame separation (30 12 xx); replicate so each open matches the MPPS trace.
+        self.SetDelay(delay)
+        self._command_acked(TXCANFrame.set_cf_separation_3012(cf_separation))
     def close_can(self) -> None:
         """Tear the CAN channel down, symmetric to AM_OpenCan (which opens with the
         30 10 config + 30 09 activate): send StopCan (30 01) then Finish (30 0a), each
@@ -546,13 +560,82 @@ class MPPSCable(ECU_DLL_IO, Cable):
         # opcodes are CAN-only and must not be sent here. NOT AM_Reset (bootloader).
         self.opened = False
 
-    def read(self) -> bytes:
-        return self.AM_Read()
+    def write(self, message: bytes) -> int:
+        """Send one application message on the open CAN channel, framed per the
+        transport open_can set. The firmware does the ISO-TP/VW-TP segmentation; we
+        add only the 30 11 opcode and, for ISO-TP, the leading length byte that tells
+        the firmware the payload size (Uds_Request in the stock F011.dll). Flushes any
+        stale RX first, exactly as the DLL's CleanBusy does before every send.
+
+        ISO-TP / VW-TP : `message` is a whole payload (e.g. a UDS service).
+        RAW            : `message` is one CAN frame's data; the cable acks it 'U'
+                         and the ECU's reply (if any) is a separate read()."""
+        message = bytes(message)
+        tp = self._transport
+        self.CleanBusy()
+        if tp is not None and tp.transport is CANTransport.RAW:
+            self.AM_Write(TXCANFrame.send_can_3011(message))
+            ack = self._read_ack()                      # cable 'U'; marks hung on miss
+            return len(message) if ack and ack[0] == opcodes.ACK_U else 0
+        # ISO-TP (and anything else the firmware segments): prepend the length byte.
+        if len(message) > 0xFF:
+            raise ValueError("message too long for the 8-bit ISO-TP length byte")
+        self.AM_Write(TXCANFrame.send_can_3011(bytes((len(message),)) + message))
+        return len(message)
+
+    RAW_FRAME_LEN = 8    # the ECU's boot-mode reply is one fixed 8-byte CAN frame
+
+    def read(self, timeout: float | None = None) -> bytes | None:
+        """Return the next response, or None if nothing arrives in time. In ISO-TP the
+        cable replies as [length][payload] and a 0x7F..0x78 "response pending" is
+        waited out (Uds_ReadResponse); in RAW (boot) mode the reply is one fixed 8-byte
+        frame (ff/01 <status> <data...>), NOT length-prefixed. A total silence (an
+        unplugged / unacked ECU, which hangs the firmware) returns None and sets
+        self.unresponsive - the uniform "no response" every caller handles the same."""
+        timeout_ms = int(timeout * 1000) if timeout else DEFAULT_READ_TIMEOUT_MS
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        if self._transport is not None and self._transport.transport is CANTransport.RAW:
+            return self._await_read(self.RAW_FRAME_LEN, deadline, mark_hung=True)
+        while True:
+            head = self._await_read(1, deadline, mark_hung=True)   # length byte
+            if head is None:
+                return None
+            length = head[0]
+            if length in (0x00, 0x80):          # leading sentinel: real length follows
+                head = self._await_read(1, deadline, mark_hung=True)
+                if head is None:
+                    return None
+                length = head[0]
+            if length == 0:
+                return b""
+            payload = self._await_read(length, deadline, mark_hung=False)
+            if payload is None:
+                return None
+            if len(payload) >= 3 and payload[0] == 0x7F and payload[2] == 0x78:
+                continue                        # negative "response pending": keep waiting
+            return payload
+
+    def _await_read(self, n: int, deadline: float, mark_hung: bool) -> bytes | None:
+        """Wait until the RX queue holds >= n bytes (or `deadline`), then read them;
+        None on timeout. Polls the queue rather than a bare AM_Read, which would block
+        for the driver's ~5 s timeout; a timeout with mark_hung flags the firmware
+        unresponsive (the CAN no-ack hang - replug only)."""
+        while self.AM_GetQueue() < n:
+            if time.monotonic() >= deadline:
+                self.tracer.string(f"read: no reply ({n} bytes) before timeout",
+                                   TraceLevel.DEBUG)
+                if mark_hung:
+                    self.unresponsive = True
+                return None
+            time.sleep(0.001)
+        return self.AM_Read(n)
+
     def read_queue_len(self) -> int:
         return self.AM_GetQueue()
 
-    def write(self, data: bytes) -> int:
-        return self.AM_Write(data)
+    def empty_read_queue(self) -> bool:
+        "Byte-level RX flush (not a message read): the cable's CleanBusy."
+        return bool(self.CleanBusy())
 
     def get_volts(self) -> float:
         return self.AM_GetVolts()
