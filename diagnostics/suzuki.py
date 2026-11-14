@@ -8,8 +8,11 @@ with no SecurityAccess. Layouts recovered from O006.dll (Uds_ReadEcuIdent_1A + i
 display); the one DLL serves Opel/GM/Suzuki, so its "Opel ..." labels are generalised
 here. The generic slicing lives in diagnostics.records.
 
-On a real 8DS only 0x90 (VIN) and 0x99 (programming date) answer; 0x92/0x96/0x97/0xC1
-return no data (the 8DS uses different identifier numbers for HW/SW/engine code).
+Hardware-verified identifier set on the 8DS (from a read-only CAN sniff + our own identify
+trace): 0x8E (part number "33920-60P0"), 0x8A (part number + '*'), 0x90 (VIN), 0x8D
+(2 bytes, 00 01) and 0x99 (programming date, e.g. 2013-06-27). 0x92/0x97 are supported
+but returned all-0xFF filler on the test car; 0xC1/0x96 are not supported (7F). read_did_
+kwp / parse_ident skip any identifier the ECU does not answer or that is all-FF filler.
 """
 from .records import parse_fields
 
@@ -39,7 +42,16 @@ def _prog_date(record: bytes) -> list[tuple[str, str]]:
 # (diagnostics.records.parse_fields) or a callable(record) -> [(label, value), ...].
 # Labels follow O006.dll's ident display with its "Opel" prefix dropped (shared DLL).
 IDENTS: dict[int, tuple[str, object]] = {
+    # 8DS set - confirmed from the read-only sniff. Labels for 0x8A/0x8D are PROVISIONAL
+    # (meaning not yet confirmed - see the driver); 0x8E is clearly the part number.
+    0x8E: ("Part Number",         [("Part Number",         0, None, "ascii")]),
+    0x8A: ("Part Number (alt)",   [("Part Number (alt)",   0, None, "ascii")]),
+    0x8D: ("Identifier 8D",       [("Identifier 8D",       0, None, "hex")]),
+    # Common to both 8DS and 6-series:
     0x90: ("VIN",                 [("VIN",                 0, None, "ascii")]),
+    # 6-series set (O006.dll labels) - all tested on the 8DS (identify trace 261111_1906):
+    # 0x99 answers (programming date); 0xC1/0x96 -> 7F (not supported); 0x92/0x97 answer but
+    # all-0xFF filler, so their O006 labels are not value-confirmed on this ECU.
     0xC1: ("Hardware Number",     [("Hardware Number",     0, None, "ascii")]),
     0x92: ("Marelli Hardware No", [("Marelli Hardware No", 0, None, "ascii")]),
     0x96: ("Marelli Software No", [("Marelli Software No", 0, None, "ascii")]),

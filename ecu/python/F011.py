@@ -83,7 +83,7 @@ BOOT_TX, BOOT_RX = 0x1E394001, 0x1E3D4001          # mode 6 raw / mode 2 ISO-TP
 SEC_LEVEL = 0x62                                    # SecurityAccess request sub-func
 
 # ECU-type id (high word) -> (calib_start, calib_end, required_image_size).
-# Read is always 0..image_size; write targets calib_start..calib_end.
+# Key is the CPU type: 8F3 uses PowerPC MPC5565
 ECU_TYPES = {
     0x5565: (0x1C0000, 0x200000, 0x200000),
     0x5554: (0x1C0000, 0x200000, 0x200000),
