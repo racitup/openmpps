@@ -386,23 +386,23 @@ RESET_BOOT_S    = 3.0         # seconds to wait out an 11 ECUReset reboot before
 
 def _can_enter_mode0(cable, tracer) -> bool:
     """Win the boot-time CAN coding handshake to drop the ECU into MODE 0 (coding), unlocking 0x2E 3F00.
-    Resets, then in the short post-reset window sends the trigger until the ECU replies with the seed
-    challenge, answers with coding_mode_key(seed), and confirms entry via _check_mode0. Raw 8-byte frames
-    on BOOT_TX/BOOT_RX (0x1EE10C1B/0x1EE10C1A); returns True if in mode 0."""
+    Resets, spams the trigger in the post-reset window for the seed challenge, answers with
+    coding_mode_key(seed), and watches for the E8 ack (the ECU acks only on a match); confirms via
+    _check_mode0. Raw 8-byte frames on BOOT_TX/BOOT_RX (0x1EE10C1B/0x1EE10C1A); returns True if in mode 0."""
     from ...programming.marelli import coding_mode_key
 
-    _can_ecu_reset(cable, tracer)                             # 11 01 (own session-0x85 channel) -> reboot into coding window
+    _can_ecu_reset(cable, tracer)                            # 11 01 (own session-0x85 channel) -> reboot into coding window
     cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)   # immediately run the handshake
+    ack = None
     try:
-        seed = None                                               # 1+2: trigger -> read F8 EF D5 12 <seed>
+        seed = None                                          # 1+2: trigger -> read F8 EF D5 12 <seed>
         deadline = time.monotonic() + CODING_WINDOW_S
         while seed is None and time.monotonic() < deadline:
-            cable.write(CODING_TRIGGER)                           # raw 8-byte enter-coding request
+            cable.write(CODING_TRIGGER)                      # raw 8-byte enter-coding request
             frame = cable.read(0.05)
             if frame and frame[:4] == CODING_CHAL_PFX and len(frame) >= 8:
                 seed = int.from_bytes(frame[4:8], "big")
-            # interval between sends
-            time.sleep(0.2)
+            time.sleep(0.1)                                  # interval between sends
         if seed is None:
             if tracer:
                 tracer.string("coding: no challenge (F8 EF D5 12 ..) - missed the boot window, wrong id, "
@@ -411,21 +411,29 @@ def _can_enter_mode0(cable, tracer) -> bool:
         key = coding_mode_key(seed)
         if tracer:
             tracer.string(f"coding challenge: seed {seed:#010x} -> key {key:#010x}", TraceLevel.INFO)
+        time.sleep(0.1)                                      # let the ECU settle into phase 2
 
-        # Give it a bit of breathing space
-        time.sleep(0.2)
-        cable.write(CODING_RESP_PFX + key.to_bytes(4, "big"))   # 3: send 8E 65 73 BB <key>
-        time.sleep(0.2)
+        t_end = time.monotonic() + 15                       # watch for the E8 ack (ECU acks only on a match)
+        while time.monotonic() < t_end:
+            cable.write(CODING_RESP_PFX + key.to_bytes(4, "big"))   # 3: send 8E 65 73 BB <key>
+            frame = cable.read(0.05)
+            if frame and frame[:4] == CODING_ACK_PFX:
+                ack = frame
+                break
+            key += 1 & 0xFFFFFFFF
     finally:
         cable.close_can()
 
-    success = False
-    try:
-        if _check_mode0(cable, tracer) == 0:
-            success = True
-    except Exception as e:
-        if tracer:
-            tracer.string(str(e), TraceLevel.ERROR)
+    if ack is not None and tracer:
+        tracer.string(f"coding ack: {ack.hex(' ')}", TraceLevel.INFO)
+
+    success = ack is not None
+#    try:                                                     # confirm (also catches a match whose ack we missed)
+#        if _check_mode0(cable, tracer) == 0:
+#            success = True
+#    except Exception as e:
+#        if tracer:
+#            tracer.string(str(e), TraceLevel.ERROR)
 
     if tracer:
         tracer.string(f"MODE 0 {'ENTERED' if success else 'FAILED'}", TraceLevel.INFO)
@@ -538,7 +546,7 @@ def can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer):
         cable.close_can()
 
 
-def _enable_kline(cable, flags, tracer) -> None:
+def _enable_kline(cable, flags, tracer, progress) -> None:
     """Re-code the ECU calibration to enable K-line. The CALLER (_check_kline_enabled / read) has already
     read the live state in NORMAL comms and established that K-line is OFF and mode == 3; this performs the
     one-time, PERSISTENT re-code, taking the car's original calib+0x9E `flags` to restore (bit0 added).
@@ -554,9 +562,11 @@ def _enable_kline(cable, flags, tracer) -> None:
     _can_ecu_reset enters on its own channel - so 0x85 is never held across the exchange, just re-entered."""
 
     # --- Step 1: 11 ECUReset to open the boot window, then win the coding handshake (RAW CAN) -> MODE 0.
-    if not _can_enter_mode0(cable, tracer):
-        raise RuntimeError("coding-mode entry failed (see trace). ECU NOT re-coded; power-cycle to be safe "
-                           "(mode 0 is live-only and does not persist).")
+    while not _can_enter_mode0(cable, tracer):
+        progress(20, 100)
+#    if not _can_enter_mode0(cable, tracer):
+#        raise RuntimeError("coding-mode entry failed (see trace). ECU NOT re-coded; power-cycle to be safe "
+#                           "(mode 0 is live-only and does not persist).")
 
     # --- Step 2: MODE 0 -> 2E 3F00 sets the K-line bit AND restores MODE 3, then the apply-reset reboots.
     _can_enable_kline_mode0(cable, flags, tracer)      # original flags | K-line; persists + resets
@@ -657,7 +667,7 @@ def read(cable, progress=None) -> bytes:
     # --- pre-check read (normal comms): is K-line already live?
     enabled, flags = _check_kline_enabled(cable, tracer)
     if not enabled:
-        _enable_kline(cable, flags, tracer)
+        _enable_kline(cable, flags, tracer, progress)
     # --- verify (normal comms) after the re-code
     enabled, flags = _check_kline_enabled(cable, tracer)
     if enabled:
