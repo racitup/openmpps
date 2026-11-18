@@ -1418,6 +1418,110 @@ class MPPSCable(ECU_DLL_IO, Cable):
         dll.AM_GetQueue(ctypes.byref(count))
         return count.value
 
+    # --- Passive sniffing (MPPS) ------------------------------------------
+    # Firmware hooks (AmtFlash 1.08.21): transport mode 0 forwards received CAN frames raw, and
+    # command 30 0D 01 turns on per-frame "frame-info + id" in that forward (CanRx_Dispatch gate
+    # _2_2). So a sniff = open mode 0 + 30 0D 01 + poll AM_Read. CAN and K-line are ONE channel at
+    # a time (SJA1000 vs UART), so there is no simultaneous dual-bus sniff.
+    _BITRATE_INDEX = {10_000: 1, 20_000: 2, 50_000: 3, 100_000: 4, 125_000: 5,
+                      250_000: 6, 500_000: 7, 800_000: 8, 1_000_000: 9}
+
+    def sniff_can(self, baud, can_id=0, mask=0, *, extended=True, idle_timeout=None):
+        """Passive CAN sniff (see Cable.sniff_can). Opens raw RX-forward mode (firmware mode 0),
+        enables per-frame id forwarding (30 0D 01), then yields (arb_id, data), filtering host-side
+        by (id & mask) == (can_id & mask).
+
+        *** FIRST CUT - three things to confirm on the bench, all isolated below:
+          (1) AM_OpenCan sets the SJA1000 acceptance filter to EXACT-MATCH on can_id, so a mask wider
+              than one id captures ONLY can_id until a promiscuous 30 10 config (AMR = don't-care) is
+              hand-crafted - FUN_CODE_24ff's mask packing isn't fully reversed yet. For the two coding
+              ids, that promiscuous config is the missing piece.
+          (2) the mode-0 forward framing assumed by _parse_sniff_can ('U' | id[4 BE] | dlc | data).
+          (3) whether mode 0 auto-forwards RX to the host queue, or needs an activate/poll. ***"""
+        bitrate = self._BITRATE_INDEX.get(baud)
+        if bitrate is None:
+            raise ValueError(f"unsupported CAN baud {baud}; known: {sorted(self._BITRATE_INDEX)}")
+        self.checksum_unlock()                                 # CAN commands are dropped until unlocked
+        if not self.AM_OpenCan(can_id, 0, bitrate, 0, 1 if extended else 0, 0, mode=0):
+            raise RuntimeError("sniff_can: AM_OpenCan (raw mode 0) was not acked")
+        self.AM_Write(bytes((0x30, 0x0D, 0x01)))               # enable per-frame frame-info + id
+        buf = bytearray()
+        last = time.monotonic()
+        try:
+            while True:
+                n = self.AM_GetQueue()
+                if n:
+                    buf += self.AM_Read(min(n, 0x200))
+                    last = time.monotonic()
+                    for arb, data in self._parse_sniff_can(buf):
+                        if (arb & mask) == (can_id & mask):
+                            yield arb, data
+                elif idle_timeout is not None and time.monotonic() - last > idle_timeout:
+                    return
+                else:
+                    time.sleep(0.002)                          # don't busy-spin the USB poll
+        finally:
+            try:
+                self.close_can()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parse_sniff_can(buf):
+        """Pull complete raw-mode frames out of `buf` (consumed in place), yielding (arb_id, data).
+        ASSUMED framing - BENCH-VERIFY against a real capture: 0x55 'U' | id[4 big-endian] | dlc |
+        data[dlc]. On a malformed marker it drops one byte and resyncs; a partial tail is kept."""
+        while True:
+            start = buf.find(0x55)
+            if start < 0:
+                buf.clear()
+                return
+            if start:
+                del buf[:start]
+            if len(buf) < 6:                                   # need 'U' + id(4) + dlc
+                return
+            dlc = buf[5]
+            if dlc > 8:                                        # bad marker (0x55 was data) -> resync
+                del buf[0]
+                continue
+            if len(buf) < 6 + dlc:
+                return                                         # wait for the rest of the frame
+            arb = int.from_bytes(buf[1:5], "big")
+            data = bytes(buf[6:6 + dlc])
+            del buf[:6 + dlc]
+            yield arb, data
+
+    def sniff_kline(self, baud=10400, *, data_bits=8, parity=0, stop_bits=1, idle_timeout=None):
+        """Passive K-line sniff (see Cable.sniff_kline): set the serial baud/framing and stream
+        received bytes.
+
+        *** FIRST CUT - bench-verify the cable forwards K-line RX passively at all: the 0x25 command
+        family is built for ACTIVE KWP (fast-init then request/response), so a pure listen mode may
+        not exist in the firmware. If AM_Read stays empty while the K-line is active, the cable isn't
+        monitoring and this needs a firmware path we haven't found. ***"""
+        if self.opened == "CAN":
+            raise RuntimeError("sniff_kline: a CAN channel is open; close it first")
+        self.AM_SetBaud(baud)
+        self.AM_SetChars(data_bits, parity, stop_bits)
+        last = time.monotonic()
+        try:
+            while True:
+                n = self.AM_GetQueue()
+                if n:
+                    chunk = self.AM_Read(min(n, 0x200))
+                    if chunk:
+                        last = time.monotonic()
+                        yield chunk
+                        continue
+                if idle_timeout is not None and time.monotonic() - last > idle_timeout:
+                    return
+                time.sleep(0.002)
+        finally:
+            try:
+                self.close_kline()
+            except Exception:
+                pass
+
 ### DEBUG / TEST CODE
 
 def test_cable():

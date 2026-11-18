@@ -110,6 +110,38 @@ class Cable:
         that stops answering surfaces as None, uniformly across cables."""
         raise NotImplementedError
 
+    # --- Passive sniffing (listen-only; must never transmit on the bus) ---
+    def sniff_can(self,
+        baud: int,                 # bps
+        can_id: int = 0,           # acceptance id (see mask)
+        mask: int = 0,             # 0 = accept ALL ids (promiscuous); a set bit must match can_id,
+                                   # i.e. a frame passes when (frame_id & mask) == (can_id & mask)
+        *,
+        extended: bool = True,     # 29-bit (True) or 11-bit (False) arbitration ids
+        idle_timeout: float | None = None,  # stop after this many seconds with no frame (None = run forever)
+    ):
+        """Passively capture CAN frames. A GENERATOR yielding (arb_id: int, data: bytes) for each
+        received frame whose id passes (frame_id & mask) == (can_id & mask) - mask=0 captures the
+        whole bus. Listen-only: it MUST NOT transmit. Opens the channel on the first iteration and
+        closes it when the generator is closed or exhausted; `idle_timeout` ends iteration after that
+        long with no traffic. Use for capturing an exchange between two other nodes (e.g. a genuine
+        tool and the ECU)."""
+        raise NotImplementedError
+
+    def sniff_kline(self,
+        baud: int = 10400,         # bps (10400 = KWP2000 default)
+        *,
+        data_bits: int = 8,
+        parity: int = 0,           # 0 none, 1 odd, 2 even
+        stop_bits: int = 1,
+        idle_timeout: float | None = None,
+    ):
+        """Passively capture K-line traffic (single-wire ISO 9141 / 14230 serial). A GENERATOR
+        yielding raw byte chunks as they arrive - K-line has no hardware address filter, so this
+        sees the whole half-duplex line (both tester and ECU bytes). Defaults to 10400 8N1. Listen-
+        only: it MUST NOT transmit. `idle_timeout` ends iteration after that long idle (None = forever)."""
+        raise NotImplementedError
+
     def read_queue_len(self) -> int:
         raise NotImplementedError
     def empty_read_queue(self) -> bool:
