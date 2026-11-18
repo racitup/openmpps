@@ -29,11 +29,15 @@ class Cable:
         tx_ID: int,         # TX arbitration id (id we send on, 11/29 bit)
         # TODO: inspect the cable firmware for what these actuall do and make the timing params cable-agnostic
         delay: int = 0x0A,          # post-open send-timer delay (cable-specific units)
-        cf_separation: int = 0x02,  # consecutive-frame separation time for multi-frame TX
+        cf_separation: int = 0x02,  # consecutive-frame separation time for OUR multi-frame TX
+        fc_stmin: int | None = None,  # None = cable default; int = the STmin the cable puts in the
+                                      # flow-control it sends the ECU, pacing the ECU's RESPONSE frames
+                                      # (0 = no gap -> fast bulk reads). Cable-specific; ignored if unsupported.
     ) -> None:
         """Open (or re-open) the CAN channel and apply the post-open timing (delay +
-        consecutive-frame separation, as Can_Open_Ids does). Raises if the transport is
-        unsupported or the channel will not open, so callers can just open and carry on."""
+        consecutive-frame separation, as Can_Open_Ids does). `fc_stmin` optionally overrides the
+        response flow-control STmin for fast bulk reads. Raises if the transport is unsupported or
+        the channel will not open, so callers can just open and carry on."""
         raise NotImplementedError
     def close_can(self) -> None:
         raise NotImplementedError
@@ -43,36 +47,67 @@ class Cable:
         dataBits: int,
         parity: int,
         stopBits: int,
+        target: int = 0x00,         # ECU (destination) KWP address - put in each frame header
+        source: int = 0x00,         # tester (our) KWP address - put in each frame header
+        *,
+        init_const: int = 0x19,     # fast-init low-pulse constant for kline_start_comm (25ms)
+        read_first_timeout: float = 0.6,  # s to wait for the FIRST reply byte (slow single wire)
+        read_idle_gap: float = 0.04,      # s of RX silence that marks a reply complete
+        read_max_total: float = 1.5,      # s hard cap on one reply accumulate
     ) -> bool:
-        "Low datarate single wire serial comms"
+        """Open a K-line (single-wire serial) channel. Like open_can, the ADDRESSING lives
+        here (target/source go into every KWP frame header the cable builds), so the protocol
+        layer above moves plain service bytes through write()/read() exactly as it does on CAN.
+        The read_* timings tune the accumulate-until-idle reply read (K-line has no length
+        framing and is slow, ~1ms/byte); init_const is the fast-init pulse for kline_start_comm."""
         raise NotImplementedError
     def close_kline(self) -> None:
         raise NotImplementedError
 
+    def kline_fast_init(self, message: bytes,
+                        init_const: int | None = None) -> bytes | None:
+        """Perform a K-line fast-init (ISO 14230-2, DATALINK layer): emit the wake pulse, then
+        send `message` (addressed with the target/source from open_kline) and return the ECU's
+        reply as stripped service bytes, or None if it did not answer. This is the physical init
+        only - toggling the wire is something only the cable can do, which is why it lives here
+        and not in the protocol client. The APPLICATION meaning (that `message` is a KWP2000
+        StartCommunication 0x81 and a good reply is 0xC1) belongs to the caller; see
+        protocol/kwp.py KwpClient.start_communication, which passes the service and checks the
+        reply. `init_const` overrides the open_kline pulse constant for this call."""
+        raise NotImplementedError
+
     # --- Transport-aware message I/O --------------------------------------
     # read()/write() are THE interface the protocol layer uses, and they move one
-    # application MESSAGE, framed per the CANTransportMode given to open_can:
-    #   ISO-TP / VW-TP : a whole payload (e.g. a UDS service), the cable doing the
-    #                    segmentation - in firmware (MPPS) or via a protocol/
+    # application MESSAGE (plain service bytes), framed per the channel that is open:
+    #   open_can ISO-TP / VW-TP : a whole payload (e.g. a UDS service), the cable doing
+    #                    the segmentation - in firmware (MPPS) or via a protocol/
     #                    transport module the cable composes over its raw frames.
-    #   RAW            : one CAN frame's data byte-for-byte.
-    # All cable-specific framing (the MPPS 30 11 opcode, the ISO-TP length byte,
-    # the [len][payload] reply) lives in the cable, so the protocol layer above is
-    # identical for every cable. This is why a cable that hangs with no reply (the
-    # MPPS firmware on an unacked CAN frame) must still turn that into a read()
-    # timeout here, not a block - "no response" is a uniform outcome.
+    #   open_can RAW   : one CAN frame's data byte-for-byte.
+    #   open_kline     : a KWP2000 service; the cable adds the [fmt][target][source]
+    #                    header (addressing from open_kline) + checksum on write, and
+    #                    strips them on read - the K-line analogue of ISO-TP framing.
+    # All cable-specific framing (the MPPS 30 11 opcode, the ISO-TP length byte, the
+    # [len][payload] reply, the KWP header/checksum) lives in the cable, so the protocol
+    # layer above (UdsClient over CAN, KwpClient over K-line) is identical for every
+    # cable. This is why a cable that hangs with no reply (the MPPS firmware on an unacked
+    # CAN frame) must still turn that into a read() timeout here, not a block - "no
+    # response" is a uniform outcome. The K-line session handshake is the one extra step,
+    # done once via kline_fast_init before read()/write() carry normal requests.
     #
     # Whether a cable frames a transport in hardware or runs a protocol/ transport
-    # module over its raw frames is the cable's own business, decided inside open_can
-    # (which fails if it can do neither); nothing above the cable needs to know.
+    # module over its raw frames is the cable's own business, decided inside open_can /
+    # open_kline (which fail if they can do neither); nothing above the cable needs to know.
 
     def write(self, message: bytes) -> int:
-        "Send one message, framed per the transport open_can set. Returns bytes sent."
+        """Send one message (plain service bytes), framed per the open channel - the ISO-TP/
+        VW-TP/RAW transport from open_can, or the KWP header+checksum for an open_kline
+        channel. Returns bytes sent."""
         raise NotImplementedError
     def read(self, timeout: float | None = None) -> bytes | None:
-        """Return the next response message (its payload), or None if none arrives
-        within `timeout` (None = the cable's default). MUST NOT block indefinitely:
-        a link that stops answering surfaces as None, uniformly across cables."""
+        """Return the next response message (its service-byte payload, transport framing
+        stripped), or None if none arrives within `timeout` (None = the cable's default).
+        Serves both open_can and open_kline channels. MUST NOT block indefinitely: a link
+        that stops answering surfaces as None, uniformly across cables."""
         raise NotImplementedError
 
     def read_queue_len(self) -> int:

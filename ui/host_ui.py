@@ -41,6 +41,8 @@ Trace Columns:
 - Direction
 - Decode
 Maybe: Tuning/Software Edit
+
+TODO: Refactor into tabs
 """
 import collections
 import configparser
@@ -194,6 +196,10 @@ class ToolTip:
 MB_YES, MB_NO, MB_OK, MB_CANCEL, MB_ABORT, MB_RETRY, MB_IGNORE = (1 << i for i in range(7))
 MODAL_RESULT = {"ok": 1, "cancel": 2, "abort": 3, "retry": 4, "ignore": 5, "yes": 6, "no": 7}
 
+
+class ReadAborted(Exception):
+    "Raised from the read progress callback when the user clicks Abort; drives clean teardown."
+
 REPLUG_MESSAGE = ("The cable has stopped responding, usually after CAN frames went "
                   "unanswered (no ECU on the bus).\n\nUnplug the cable, plug it back "
                   "in, then try again.")
@@ -340,6 +346,8 @@ class HostUI:
         self._timer_t0 = 0.0
         self._io_lock = threading.RLock()  # the ONE primitive serializing cable USB access
         self._closing = False            # set by on_close; stops the voltage poll
+        self._abort_read = threading.Event()  # set by the Abort button; checked in _py_progress
+        self._reading = False                 # True only while a Python read() is in progress
         self._release_thread: Optional[threading.Thread] = None   # see _cable_wedged
         # The last Identify/Read/Write, for the Clear & Log file names.
         self._last_action: Optional[str] = None
@@ -520,6 +528,11 @@ class HostUI:
         self.btn_read.pack(side="left", padx=(0, 6), pady=4)
         self.btn_write = ttk.Button(btns, text="Write", width=14, command=self.on_write)
         self.btn_write.pack(side="left", pady=4)
+        # Abort: enabled only while a read() runs (managed in _py_run). Deliberately NOT part of
+        # set_controls_frozen so it stays clickable mid-read; read-only (no effect on write).
+        self.btn_abort = ttk.Button(btns, text="Abort", width=10,
+                                    command=self._on_abort_read, state="disabled")
+        self.btn_abort.pack(side="left", padx=(12, 0), pady=4)
 
         # Options the driver queries (GetSpeed / AskReadLen / GetComms / GetSecurity).
         # Kept as plain ints (written on the UI thread by the variable traces) so the
@@ -749,6 +762,14 @@ class HostUI:
         # No file prompt here: the driver's FileData export opens the dialog itself
         # (GetWriteFileLen) and checks the file; _prepare_write then confirms.
         self._start_op("WriteEcu")
+
+    def _on_abort_read(self) -> None:
+        """Request a clean stop of the running read(). Sets the flag _py_progress checks
+        between blocks; the read then raises ReadAborted and its own finally runs the normal
+        teardown (EcuReset + close_can). No effect on a write."""
+        self._abort_read.set()
+        self.btn_abort.configure(state="disabled")
+        self._set_status("read abort requested - stopping at the next block...")
 
     def _start_op(self, op: str) -> None:
         row = self._selected_row()
@@ -1000,6 +1021,8 @@ class HostUI:
 
     def _py_progress(self, done: int, total: int) -> None:
         "Progress callback for the Python read/write (runs on the op worker thread)."
+        if self._reading and self._abort_read.is_set():
+            raise ReadAborted(f"read aborted by user at {done}/{total} bytes")
         pct = int(done * 100 / total) if total else 0
         self.root.after(0, lambda: (self.prog.configure(value=pct),
                                     self.lbl_pct.configure(text=f"{pct}%")))
@@ -1048,14 +1071,22 @@ class HostUI:
                 self._err(f"[host] {drv.id}: python read not available")
                 return False
             self._log(f"[host] python read() ...")
+            self._abort_read.clear()
+            self._reading = True
+            self.root.after(0, lambda: self.btn_abort.configure(state="normal"))
             self.start_timer()
             try:
                 image = drv.read(self.cable, progress=self._py_progress)
+            except ReadAborted as e:
+                self._log(f"[host] {e}")
+                return False
             except Exception as e:                       # noqa: BLE001
                 self._err(f"[host] read failed: {e!r}")
                 return False
             finally:
                 self.stop_timer()
+                self._reading = False
+                self.root.after(0, lambda: self.btn_abort.configure(state="disabled"))
             # Suggest a filename like the DLL: Make_EcuMaker_EcuType_<part>_org.Bin.
             part = drv.part_numbers[0] if drv.part_numbers else drv.id
             suggested = self._read_file_name(part + ".Bin")

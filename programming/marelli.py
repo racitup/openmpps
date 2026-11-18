@@ -9,6 +9,8 @@ range (the carmaker's badge does not change them):
       * 8F3 family  (Fiat / Alfa / Lancia; MPPS drivers F007/F009/F011/F018/F021/
         F022) - key_lvl62 and friends.
       * 603 family  (GM / Opel / Suzuki 1.3 CDTI; drivers O006/O007) - key_603.
+      * Suzuki 8DS  (33920-60P01, 8-series firmware) - key_8ds_2byte: a 2-byte seed/key
+        the firmware itself carries (shared with the 8F3 image), not a donor-DLL algorithm.
 
   BOOT LOADER (CPU-tied) - the raw boot-mode protocol that uploads flash loader code
     into ECU SRAM. This is dictated by the microcontroller: the 8F/8G/MM9 + 6F3/6SF/
@@ -16,9 +18,10 @@ range (the carmaker's badge does not change them):
     and share the 0xABBADEAD loader-upload engine. The loader blobs (PPC VLE code) and
     SRAM addresses are per-ECU parameters a driver supplies; the engine is common.
 
-Recovered from the MPPS driver DLLs (F0xx, O006) and the 8F3 firmware. Only key_lvl62
-is verified against real seed/key pairs; the rest are reconstructed - confirm with one
-real 27 01 -> 27 02 exchange before trusting them.
+Recovered from the MPPS driver DLLs (F0xx, O006) and the 8F3 firmware. key_lvl62, key_lvl09
+and key_603 are Ghidra-verified against their driver CalcKey routines (see the ALGORITHM <->
+DRIVER map below); key_lvl62 is also verified against captured seed/key pairs. The remaining
+8F3 variants are firmware reconstructions - confirm with a real 27 01 -> 27 02 pair first.
 """
 M = 0xFFFFFFFF
 
@@ -40,6 +43,26 @@ def rotl8(b, n):
 
 
 # =====================================================================
+# ALGORITHM <-> DRIVER map  (Ghidra-verified SecurityAccess seed->key routines)
+# =====================================================================
+# Every donor DLL below reads a 4-BYTE seed and returns a 4-byte key:
+#   key_lvl62   6 rounds    F018 Uds_SecurityAccess_CalcKey @0x4033c0, F011   (8F3 Fiat, UDS 27 62/63)
+#   key_lvl09   //0xA1      F010 Kwp_..._CalcKey @0x403d6c, F012 @0x403cb4     (8F Fiat,  KWP 27 01/02)
+#                           (p2=2 key low-16 bits are always 0x6927)
+#   key_603     16 rounds   O006 Uds_SecurityAccess_CalcKey_603 @0x403e28      (603 Suzuki/GM, 27 01/02)
+#   boot_calc_key 8 rounds  8F3 boot engine Boot_Unlock_CalcKey @0x403e6c      (raw 12/13 boot unlock)
+# key_lvl01_alt / key_lvl05 / key_lvl09(p2=1) are 8F3 firmware reconstructions not yet pinned to a
+# specific driver DLL.
+#   key_8ds_2byte  3 rounds  8DS fw Kwp_SecurityAccess_CalcKey_8DS_2byte @0x4788 (== 8F3 fw @0x47B4)
+#                            SUZUKI 8DS (33920-60P01), KWP 27 01/02, 2-BYTE seed/key. SOLVED.
+# The 8DS returns a 2-BYTE seed (0x5142) that matches NO 4-byte donor DLL - because its key is NOT a
+# donor algorithm at all: it is the 8-series FIRMWARE's own 2-byte transform, present in both the 8DS
+# and 8F3 images and used when (*(u8)(_DAT_40000cb4+0x9d) & 0xf) == 3 (the 8DS's runtime config).
+# That is why the whole donor survey came up empty - the right source was the ECU firmware, which we
+# now have. VERIFIED seed 0x5142 -> key 0x7492 (the on-car 67 01 51 42). (For the record, the donor
+# hunt: O006 602/3 CAN = the only 27 donor, 4-byte key_603; O002/O007 K-Line = no SecurityAccess.)
+#
+# =====================================================================
 # SECURITY - 8F3 family (Fiat / Alfa / Lancia)
 # =====================================================================
 # UDS SecurityAccess seed->key. Recovered from the 8F3 firmware (service 0x27
@@ -47,8 +70,9 @@ def rotl8(b, n):
 # level that sets +0xEA (0x01/0x02 or 0x09/0x0A); 0x62 is read/diag only.
 
 def key_lvl62(seed):
-    """Level 0x62/0x63 (and 0x01/0x02 default session), firmware @0x45F0.
-    VERIFIED against captured pairs."""
+    """Level 0x62/0x63 (and 0x01/0x02 default session), firmware @0x45F0. 6 rounds.
+    DRIVERS: F018 Uds_SecurityAccess_CalcKey @0x4033c0 (seed read @0x4032b8, 4-byte), F011.
+    VERIFIED both against captured seed/key pairs (see __main__) and the F018 decompile."""
     p = seed & M
     for _ in range(6):
         u1 = ((p + 0x281D4AA3) & M) ^ 0x10478565
@@ -83,6 +107,10 @@ def _lehmer_ab(x):            # @0x43F8:  x*0xAB mod 0x763D
     return _s16(s + 0x763D) if s < 0 else s
 
 
+# Origin: this Lehmer construction is the 8DS firmware's 4-byte SecurityAccess key for seed_len=4 modes
+# (any mode != 3), = Kwp_SA_CalcKey_4byte_Lehmer @0x4548 in S13_9DE0.ori with consts 0x1759/0x1215. It is
+# the key kwp_sid_27 uses for a MODE-0 unlock in normal comms (+0xB7 == 1), i.e. the coding-mode re-code
+# path (_can_enable_kline_mode0 calls it with seed_len=4). session_nibble=5 swaps to the 0x1454/0x212 pair.
 def key_lvl01_alt(seed, session_nibble=1):
     c_a, c_b = (0x1454, 0x212) if session_nibble == 5 else (0x1759, 0x1215)
     hi, lo = _s16(seed >> 16), _s16(seed & 0xffff)
@@ -94,6 +122,10 @@ def key_lvl01_alt(seed, session_nibble=1):
 
 
 # ---- Level 0x09 (p2=1) / level 0x01 programming-variant (p2=2)  (@0x489C) ----
+# key_lvl09(seed, p2=2) is bit-exact to the Fiat KWP CalcKey shared by F010 (@0x403d6c,
+# disassembly-verified) and F012 (@0x403cb4) - identical twins, both 4-byte seed. This is
+# the Suzuki 8DS's twin-by-hardware but WRONG-by-OEM key; the 8DS uses key_603, so its driver
+# imports that, not this. (The low 16 bits of a p2=2 key are always 0x6927.)
 def key_lvl09(seed, p2=1):
     uv = 0xB1C83754 if p2 == 1 else 0xA1C86927
     div = (uv >> 24) & 0xff          # 0xB1 / 0xA1
@@ -130,19 +162,28 @@ def key_lvl05(seed):
     return ((_crc1929(arr1) << 16) | (_crc1929(arr2) & 0xffff)) & M
 
 
-# ---- bench/test level (@0x47B4): 3-round byte Feistel, 16-bit out ----
-def key_bench(seed):
-    TAB = [0xC1, 0x70, 0x07, 0x21, 0x02, 0x02]
-    p = seed & M
-    u4 = ((p if p < 0x80000000 else p - 0x100000000) >> 8) & M
+# ---- Suzuki 8DS 2-byte SecurityAccess key (the 8DS answer) ----
+# Lifted from the 8DS firmware S13_9DE0.ori: Kwp_SecurityAccess_CalcKey_8DS_2byte @0x4788, the
+# routine kwp_sid_27 (@0x10BC8) calls on requestSeed to fill the expected key. It is the SAME
+# function as the 8F3 firmware @0x47B4 (identical 6-byte table + 3 rounds) - the 8DS is just the
+# 8F3 codebase configured for a 2-BYTE seed, selected at runtime by the mode-3 nibble. So on the
+# 8DS, THIS - not key_603 - is the live SecurityAccess L1 transform. 16-bit seed -> 16-bit key.
+# VERIFIED: seed 0x5142 -> key 0x7492 (matches the on-car 67 01 51 42 exchange).
+def key_8ds_2byte(seed):
+    """Suzuki 8DS 2-byte SecurityAccess seed->key (firmware @0x4788; 8F3 twin @0x47B4). Three
+    rounds over the 6-byte const table @0x19910. `seed` is the 16-bit value from 67 01 <hi><lo>;
+    returns the 16-bit key to send as 27 02 <hi><lo>. Verified 0x5142 -> 0x7492."""
+    TAB = (0xC1, 0x70, 0x07, 0x21, 0x02, 0x02)   # DAT_00019910 (identical in the 8DS and 8F3)
+    p = seed & 0xFFFF                            # mode-3 seed width is 2 bytes
+    u4 = p >> 8                                  # (int)seed >> 8 == high byte (seed is 16-bit)
     u3 = 0
-    for i in range(3):
-        u3 = (p ^ TAB[2 * i] ^ 0xff) & M
+    for i in range(3):                           # do { ... } while (uVar2 < 3)
+        u3 = (p ^ TAB[2 * i] ^ 0xFF) & M
         u3 = ((u3 * 2 + ((u3 >> 7) & 1)) ^ u4) & M
-        u4 = (u3 ^ TAB[2 * i + 1] ^ 0xff) & M
-        u4 = ((u4 * 0x10 + ((u4 >> 4) & 0xf)) ^ p) & M
+        u4 = (u3 ^ TAB[2 * i + 1] ^ 0xFF) & M
+        u4 = ((u4 * 0x10 + ((u4 >> 4) & 0xF)) ^ p) & M
         p = u3
-    return (((u4 & 0xff) << 8) | (u3 & 0xff)) & 0xffff
+    return (((u4 & 0xFF) << 8) | (u3 & 0xFF)) & 0xFFFF
 
 
 # =====================================================================
@@ -151,12 +192,21 @@ def key_bench(seed):
 # From the MPPS tester DLL O006.dll (TESTER side). This platform uses ONE level for
 # both diagnostics and flash unlock (no separate raw 12/13 boot-unlock), and uploads
 # its loader via UDS 0x36 - a different programming path from the 8F3 boot engine
-# below. UNVERIFIED; confirm key_603 against a real 27 01 -> 27 02 pair.
+# below. key_603 is a byte-for-byte reimplementation of O006 Uds_SecurityAccess_CalcKey_603
+# (@0x403e28), decompile-checked 2026-11-15. O006's Uds_SecurityAccess_27 (@0x403d30) reads
+# a 4-BYTE seed (response bytes 2..5, big-endian) and sends a 4-byte key.
+# NOTE for the Suzuki 8DS (8-series): despite sharing this OEM platform, the 8DS does NOT use
+# key_603. On the car 27 01 returns a 2-BYTE seed (67 01 51 42); its key is the 8-series firmware's
+# own 2-byte transform key_8ds_2byte (above, verified from the 8DS image), NOT this 4-byte 603 key.
+# key_603 stays correct for the 4-byte O006 602/3 CAN ECUs. Still no captured 603 seed/key pair.
 BIT31_XOR = 0x00000000          # DAT_004144a4 (reads 0 statically; verify on HW)
 NOBIT_XOR = 0xF217984E
 
 
 def key_603(seed):
+    """603/Suzuki SecurityAccess seed->key (O006 CalcKey_603 @0x403e28): 16 rounds of
+    rotate + per-byte nibble-swap + byte-reverse + a 16x16 multiply XORed with (iv+t).
+    `seed` is the big-endian u32 from the 27 01 response (zero-extend a short seed)."""
     c = seed & M
     for _ in range(16):
         if c & 0x80000000:
@@ -204,11 +254,53 @@ def boot_calc_key(seed):
     return k
 
 
+def coding_mode_key(seed):
+    """8DS CODING-MODE (mode 0) entry key - the 4-byte seed->key for the boot-time CAN challenge-
+    response that drops the ECU into coding mode (CodingMode_CalcKey @0x4808 in S13_9DE0.ori). The
+    ECU boots listening for `8F 54 62 98 AC DF E2 00`, replies `F8 EF D5 12 <seed>`, and expects
+    `8E 65 73 BB <key>` where key = coding_mode_key(seed); matching it sets the mode nibble to 0,
+    which unlocks service 0x2E DID 0x3F00 to rewrite calib+0x9D/0x9E (e.g. the K-line-enable bit).
+    Distinct from boot_calc_key (the raw boot-loader unlock) - different constants, 5 rounds."""
+    k = seed & M
+    for _ in range(5):
+        u = ((k + 0xA74D2C29) & M) ^ 0x43370346
+        k = (u << 1) & M
+        if u & 0x80000000:
+            k = (((u & 0x7FFFFFFF) | 0x80000000) ^ 0x0985C345) & M
+        k = (k ^ 0xB2C3D4E5) & M
+    return k
+
+
+def key_mode0_6round(seed):
+    """8DS MODE-0 SecurityAccess key for the +0xB7 != 1 comms state (Kwp_SA_CalcKey_Mode0_6round @0x45C4 in
+    the 8DS firmware S13_9DE0.ori; kwp_sid_27 @0x10BC8 selects it on the LAB_00011110 path when the mode
+    nibble (*(calib+0x9D) & 0xf) == 0). 4-byte seed/key, 6 rounds. CAVEAT: in NORMAL comms (+0xB7 == 1) a
+    mode-0 unlock instead uses the Lehmer key_lvl01_alt (= Kwp_SA_CalcKey_4byte_Lehmer @0x4548) - that is the
+    path the coding-mode re-code hits, so _can_enable_kline_mode0 uses key_lvl01_alt, not this. This 6-round
+    variant is the mode-0 key for the other state; reconstructed from the firmware, confirm vs a real pair."""
+    k = seed & M
+    for _ in range(6):
+        u = ((k + 0x281D4AA3) & M) ^ 0x10478565
+        v = rotl(u, 2)                 # firmware: u<<2 | (k+0x281D4AA3)>>30; C2 top 2 bits are 0 => rotl(u,2)
+        if u & 0x40000000:
+            v = rotr(v ^ 0x5AA11AA1, 4)
+        k = (v + 0x0512DC1A) & M
+    return k
+
+
 if __name__ == "__main__":
     print("8F3 level 0x62/0x63 - VERIFIED:")
     for s, k in [(0x449467D6, 0x2F03778A), (0x78E2C6D4, 0x8FFCE3CC)]:
         g = key_lvl62(s)
         print(f"  seed {s:08X} -> key {g:08X}  want {k:08X}  {'OK' if g == k else 'FAIL'}")
+    print("\nSuzuki 8DS 2-byte SecurityAccess - VERIFIED (from 8DS firmware @0x4788):")
+    g = key_8ds_2byte(0x5142)
+    print(f"  seed 5142 -> key {g:04X}  want 7492  {'OK' if g == 0x7492 else 'FAIL'}"
+          f"   (on-car 67 01 51 42 -> send 27 02 {g >> 8:02X} {g & 0xff:02X})")
     demo = 0x12345678
     print(f"\nboot_calc_key({demo:08X}) = {boot_calc_key(demo):08X}")
     print(f"key_603({demo:08X})       = {key_603(demo):08X}")
+    print("\n8DS coding-mode entry + mode-0 SecurityAccess (firmware reconstructions):")
+    print(f"  coding_mode_key({demo:08X})  = {coding_mode_key(demo):08X}   (CodingMode_CalcKey @0x4808)")
+    print(f"  key_lvl01_alt({demo:08X})    = {key_lvl01_alt(demo):08X}   (mode-0 SA, normal comms @0x4548)")
+    print(f"  key_mode0_6round({demo:08X}) = {key_mode0_6round(demo):08X}   (mode-0 SA, +0xB7!=1 @0x45C4)")

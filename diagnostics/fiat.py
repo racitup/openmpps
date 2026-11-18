@@ -4,15 +4,16 @@ fiat.py - Fiat / Marelli manufacturer-specific UDS data identifiers and formatti
 Shared by the Fiat / Alfa Romeo / Lancia Marelli drivers (F011, and the Suzuki MJD
 variant later, which reuses much of this). The DID layouts are manufacturer
 conventions recovered from the MPPS driver DLLs (e.g. F011.dll PrintEcuIdent /
-Uds_ReadEcuIdent_22F1A0 / Uds_ReadImmoOdoStatus); the generic slicing lives in
-diagnostics.records, and the standard ISO DIDs in diagnostics.generic.
+Uds_ReadEcuIdent_22F1A0 / Uds_ReadImmoOdoStatus); the standard field parsers and the
+dispatch live in diagnostics.records, and the standard ISO DIDs in diagnostics.generic.
 
-A DID maps to either a field spec (list of (label, offset, length, fmt) for the
-generic slicer) or a callable(record) -> [(label, value), ...] for the few that need
-real decoding (status bit-fields, odometer scaling). parse_did() dispatches on that.
+Each DID is an entry in DIDS (the shared (name, handler) model - see records): field()
+for a standard single value, block() for a packed multi-field layout, special() for the
+few that need real decoding (status bit-fields, odometer scaling), known() for a DID we
+recognise but have no layout for yet. parse_did() dispatches on that.
 """
 from . import services
-from .records import parse_fields
+from .records import block, decode, field, known, publish_names, special
 
 # -- DID 0xF1A0: packed ECU identification block (verified against F011.dll) -----
 F1A0_IDENT = [
@@ -65,10 +66,6 @@ def _odometer_prog(record):  # 0x2002
         if len(record) >= 3 else []
 
 
-def _flash_count(record):    # 0x2003
-    return [("ECU flash count", str(record[0]))] if record else []
-
-
 def _prog_status(record):    # 0x2010
     if len(record) < 4:
         return []
@@ -76,31 +73,24 @@ def _prog_status(record):    # 0x2010
     return [("ECU programming status", f"{val:04X}")]
 
 
-# DID -> (human name, handler). handler is a field spec (list) for the slicer, a
-# callable(record)->fields for decoded ones, or None = known DID, no layout.
-DIDS: dict[int, tuple[str, object]] = {
-    0xF1A0: ("ECU Identification", F1A0_IDENT),
-    0x2000: ("Immobiliser Status", _immo_status),
-    0x2001: ("Odometer", _odometer),
-    0x2002: ("Odometer At Last Programming", _odometer_prog),
-    0x2003: ("ECU Flash Count", _flash_count),
-    0x2010: ("ECU Programming Status", _prog_status),
-    0xF184: ("Application Software Fingerprint", None),   # 13 raw bytes (F011.dll)
-    0xF185: ("Application Data Fingerprint", None),       # 13 raw bytes (F011.dll)
+# DID -> (name, handler). Built with the records constructors: field/block are
+# declarative standard parsers, special wraps a bespoke decoder, known = no layout yet.
+DIDS: dict[int, tuple] = {
+    0xF1A0: block("ECU Identification", F1A0_IDENT),
+    0x2000: special("Immobiliser Status", _immo_status),
+    0x2001: special("Odometer", _odometer),
+    0x2002: special("Odometer At Last Programming", _odometer_prog),
+    0x2003: field("ECU Flash Count", "int", 0, 1),
+    0x2010: special("ECU Programming Status", _prog_status),
+    0xF184: known("Application Software Fingerprint"),    # 13 raw bytes (F011.dll)
+    0xF185: known("Application Data Fingerprint"),        # 13 raw bytes (F011.dll)
 }
 
 # Publish the names to the shared DID table (trace decode etc.), without clobbering.
-for _did, (_name, _handler) in DIDS.items():
-    services.DID_NAME.setdefault(_did, _name)
+publish_names(DIDS, services.DID_NAME)
 
 
 def parse_did(did: int, record: bytes) -> list[tuple[str, str]]:
     """Labelled fields for a Fiat DID record, or [] if the DID is unknown or has no
     layout. `record` is the response payload after the 62 <DID> header."""
-    entry = DIDS.get(did)
-    if not entry or entry[1] is None:
-        return []
-    handler = entry[1]
-    if callable(handler):
-        return handler(record)
-    return parse_fields(record, handler)
+    return decode(DIDS, did, record)

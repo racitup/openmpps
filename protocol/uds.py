@@ -113,17 +113,52 @@ class UdsClient:
             raise UdsError(f"ReadDID {ident:#06x} failed: {resp.hex()}")
         return {"ident": ident, "data": resp[3:]}
 
-    def security_access(self, level: int, key_fn) -> bool:
-        """SecurityAccess seed/key. Request seed with sub-function `level` (F011:
-        0x62), compute key = key_fn(seed) over the 4-byte big-endian seed, send it
-        with sub-function `level + 1` (0x63). Positive responses echo SID 0x67.
-        Seed response: 67 <level> <seed0..3>; key response: 67 <level+1>."""
+    def security_access(self, level: int, key_fn, seed_len: int = 4) -> int:
+        """SecurityAccess seed/key (service 0x27). Request the seed with sub-function
+        `level`, compute key = key_fn(seed) over the big-endian seed, and send it with
+        sub-function `level + 1`. Positive responses echo SID 0x67.
+          seed response: 67 <level>   <seed[0 .. seed_len-1]>
+          key  response: 67 <level+1>
+        `seed_len` is the seed/key width in bytes - 4 for F011 (0x62/0x63) and O006, 2 for
+        the Suzuki 8DS (0x01/0x02). The key is masked to that width and sent as `seed_len`
+        big-endian bytes. Returns the seed (int) so the caller can log/verify it; raises
+        UdsError on a negative or too-short response."""
         resp = self.request(bytes((0x27, level)))
-        if resp[0] != 0x67:
+        if resp[0] != 0x67 or len(resp) < 2 + seed_len:
             raise UdsError(f"SecurityAccess seed request failed: {resp.hex()}")
-        seed = int.from_bytes(resp[2:6], "big")
-        key = key_fn(seed) & 0xFFFFFFFF
-        resp = self.request(bytes((0x27, level + 1)) + key.to_bytes(4, "big"))
+        seed = int.from_bytes(resp[2:2 + seed_len], "big")
+        if seed == 0:
+            # An all-zero seed is the ECU's "already unlocked" signal (ISO 14229/14230
+            # convention): once SecurityAccess has been granted, requestSeed (27 <level>)
+            # replies with a zero seed and expects NO sendKey. Worse, the firmware keeps the
+            # STALE expected-key from the earlier unlock (it does not recompute it on the
+            # already-unlocked path), so sending a freshly-computed key is rejected
+            # 7F 27 35 (InvalidKey). This happens when a prior op unlocked on another channel
+            # that was reopened within the ECU's P3 timeout (the unlock flag + session persist
+            # across the cable-side channel close). Treat it as already unlocked: skip the key.
+            return seed
+        key = key_fn(seed) & ((1 << (8 * seed_len)) - 1)
+        resp = self.request(bytes((0x27, level + 1)) + key.to_bytes(seed_len, "big"))
         if resp[0] != 0x67:
             raise UdsError(f"SecurityAccess key rejected: {resp.hex()}")
-        return True
+        return seed
+
+    def read_memory_by_address(self, addr: int, length: int, *,
+                               addr_len: int = 3, len_len: int = 1, echo_len: int = 0) -> bytes:
+        """ReadMemoryByAddress (service 0x23): 23 <addr:addr_len BE> <length:len_len BE> ->
+        63 [<echo_len echoed bytes>] <data...> [trailer]. Returns exactly `length` data bytes
+        (resp[1+echo_len : 1+echo_len+length]); any trailing bytes are ignored. Raises UdsError on
+        a negative response or one too short to hold the data. Field widths vary by ECU: the
+        Suzuki/Marelli 8DS KWP form is addr_len=3, len_len=1, no leading echo (echo_len=0), and it
+        APPENDS a 3-byte trailer (the address) after the data - hence the exact-length slice rather
+        than 'rest of response'. Set echo_len if an ECU instead echoes the address before the data."""
+        req = bytes((0x23,)) + addr.to_bytes(addr_len, "big") + length.to_bytes(len_len, "big")
+        resp = self.request(req)
+        if not resp or resp[0] != 0x63:
+            raise UdsError(f"ReadMemoryByAddress 23 @{addr:#x}/{length} failed: "
+                           f"{resp.hex() if resp else '(no reply)'}")
+        data = resp[1 + echo_len : 1 + echo_len + length]
+        if len(data) != length:
+            raise UdsError(f"ReadMemoryByAddress @{addr:#x}: requested {length}, response held "
+                           f"only {len(data)} after header ({resp.hex()})")
+        return data

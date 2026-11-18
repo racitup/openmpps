@@ -26,6 +26,7 @@ Use at your own risk.
 
 ### TODO
 
+- Implement sniffer & decoder
 - Port all ECU routines to python
 - Automatically Scan and Characterise new ECUs
 - Extract the Cable bootloader code

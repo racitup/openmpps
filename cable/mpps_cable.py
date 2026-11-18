@@ -395,12 +395,14 @@ class TXCANFrame:
 
     @classmethod
     def kwp_init_2501(cls, message, ctrl=2, init_const=0x19):
-        """K-line KWP init / FastInit address (F010 Kwp_SendInit_2501). Like
-        send_2502 but opcode 25 01 with an extra init constant (observed 0x19)
-        between the control byte and the message."""
+        """K-line KWP init / FastInit address (F010 Kwp_SendInit_2501). Opcode
+        25 01 then a ONE-byte KWP-byte count (n), control byte, init constant
+        (0x19 = fast-init 25ms low pulse), then the message. NB: unlike 25 02
+        (send_2502), the 25 01 length is a single byte - F010 emits
+        `25 01 04 02 19 81 10 F1 81` for StartComm (n=4, not 00 04)."""
         message = bytes(message)
-        return (b"\x25\x01" + cls._u16be(len(message))
-                + bytes((ctrl & 0xFF, init_const & 0xFF)) + message)
+        return (b"\x25\x01" + bytes((len(message) & 0xFF,
+                ctrl & 0xFF, init_const & 0xFF)) + message)
 
     # --- control / setup (reply = single 'U' = 0x55 ack) ------------------
     @classmethod
@@ -414,6 +416,17 @@ class TXCANFrame:
     def set_cf_separation_3012(value):
         "Consecutive-frame separation time (firmware XDATA 0x0D94). Acked 'U'."
         return bytes((0x30, 0x12, value & 0xFF))
+
+    @staticmethod
+    def set_fc_template_3016(stmin=0, block_size=0, flow_status=0, pad=0x00):
+        """Flow-control template the cable sends to the ECU after an ECU First Frame
+        (30 16 + 8 bytes; modes 2/3/7/8/9 send 3 or 8 of them). The template is an ISO-TP
+        FC frame `[0x30|FS][BS][STmin]` padded to 8. THE ECU PACES ITS RESPONSE CONSECUTIVE
+        FRAMES BY THIS STmin - the firmware default is slow (~5ms/CF, i.e. ~5.5ms * every 7
+        bytes), so STmin=0 + BS=0 (send all, no inter-frame gap) turns a ~28-minute 2MB dump
+        into the ~80s CAN-bandwidth floor. FS=0 = ClearToSend. Acked 'U'."""
+        fc = bytes(((0x30 | (flow_status & 0x0F)) & 0xFF, block_size & 0xFF, stmin & 0xFF))
+        return b"\x30\x16" + fc + bytes((pad & 0xFF,)) * (8 - len(fc))
 
     @staticmethod
     def set_transport_mode_3018(mode):
@@ -473,7 +486,9 @@ class MPPSCable(ECU_DLL_IO, Cable):
         rx_id: int,         # RX arbitration id (id we receive on, 11/29 bit)
         tx_id: int,         # TX arbitration id (id we send on, 11/29 bit)
         delay: int = 0x0A,          # post-open SetDelay (24 xx) - firmware send timer
-        cf_separation: int = 0x02,  # consecutive-frame separation (30 12 xx)
+        cf_separation: int = 0x02,  # consecutive-frame separation (30 12 xx) - OUR tx pacing only
+        fc_stmin: int | None = None,  # None = keep firmware default FC template; int = send 30 16 with
+                                      # this STmin (0 = ECU bursts its response CFs - big bulk-read speedup)
     ) -> None:
         mode = _mpps_mode(tpMode)      # ValueError if the firmware has no such mode
 
@@ -524,6 +539,11 @@ class MPPSCable(ECU_DLL_IO, Cable):
         # frame separation (30 12 xx); replicate so each open matches the MPPS trace.
         self.SetDelay(delay)
         self._command_acked(TXCANFrame.set_cf_separation_3012(cf_separation))
+        # Override the firmware's default flow-control template so the ECU doesn't pace its
+        # response consecutive frames (the ~5ms/CF default = a ~28-min 2MB read). Opt-in: only
+        # when a driver asks (e.g. the 8DS bulk RAM read), so other drivers keep stock behaviour.
+        if fc_stmin is not None:
+            self._command_acked(TXCANFrame.set_fc_template_3016(stmin=fc_stmin))
     def close_can(self) -> None:
         """Tear the CAN channel down, symmetric to AM_OpenCan (which opens with the
         30 10 config + 30 09 activate): send StopCan (30 01) then Finish (30 0a), each
@@ -545,13 +565,55 @@ class MPPSCable(ECU_DLL_IO, Cable):
         dataBits: int,
         parity: int,
         stopBits: int,
+        target: int = 0x00,
+        source: int = 0x00,
+        *,
+        init_const: int = 0x19,
+        read_first_timeout: float = 0.6,
+        read_idle_gap: float = 0.04,
+        read_max_total: float = 1.5,
     ) -> bool:
         # No AM_SetKeys here: it stores the C8051 flash keys and has no K-line effect.
         # ECU drivers (F010) have no SetKeys host callback, and genuine MPPS sends it
         # only for the bootloader re-flash - so K-line never arms flash erase/write.
         result = self.AM_SetChars(dataBits, parity, stopBits) # not necessary (F010)
         self.AM_SetBaud(baud) # normally called by the ECU DLL direct
+        self.opened = "KLine"        # label tracing + route teardown (was missing)
+        self.last_channel = "KLine"
+        self._transport = None       # K-line is not an ISO-TP/CAN transport
+        # K-line addressing + reply timing + fast-init pulse, used by write()/read()/
+        # kline_start_comm so the protocol layer above moves plain service bytes.
+        self._kl_target = target & 0xFF
+        self._kl_source = source & 0xFF
+        self._kl_init_const = init_const & 0xFF
+        self._kl_read = (read_first_timeout, read_idle_gap, read_max_total)
         return result
+
+    def _kline_frame(self, service: bytes) -> bytes:
+        """Build the KWP2000 'with address' message for a K-line send: [0x80|len][target]
+        [source] <service...>. The cable firmware appends the checksum on the wire, so it is
+        not added here (mirrors kwp_message); target/source come from open_kline."""
+        service = bytes(service)
+        fmt = 0x80 | (len(service) & 0x3F)
+        return bytes((fmt, self._kl_target, self._kl_source)) + service
+
+    @staticmethod
+    def _kline_strip(raw: bytes | None) -> bytes | None:
+        """Strip the ISO 14230 header + trailing checksum off a K-line reply, returning the
+        service bytes (what read() hands up, mirroring the ISO-TP payload on CAN). Drops any
+        leading fast-init wake nulls. Returns None on no reply, b"" on an empty frame."""
+        if not raw:
+            return None
+        raw = raw.lstrip(b"\x00")        # fast-init wake-pulse framing nulls
+        if len(raw) < 4:
+            return b"" if not raw else bytes(raw)
+        fmt = raw[0]
+        hdr = 3 if (fmt & 0xC0) else 1   # address present (0x80/0xC0) -> Fmt + Tgt + Src
+        n = fmt & 0x3F
+        if n == 0:                       # length in a separate byte after the header
+            n = raw[hdr]
+            hdr += 1
+        return bytes(raw[hdr:hdr + n])
     def close_kline(self) -> None:
         # K-line has NO bus teardown command: F010 ReadEcu/WriteEcu send no stop or
         # finish opcode (its init-failure cleanup FUN_00405f0c just frees a buffer,
@@ -571,6 +633,13 @@ class MPPSCable(ECU_DLL_IO, Cable):
         RAW            : `message` is one CAN frame's data; the cable acks it 'U'
                          and the ECU's reply (if any) is a separate read()."""
         message = bytes(message)
+        if self.opened == "KLine":
+            # K-line: `message` is plain service bytes; wrap in the KWP header (addressing
+            # from open_kline) + 25 02 (firmware appends the checksum). No 'U' ack - the
+            # reply is the ECU's framed response, read via read().
+            self.CleanBusy()
+            self.AM_Write(TXCANFrame.send_2502(self._kline_frame(message)))
+            return len(message)
         tp = self._transport
         self.CleanBusy()
         if tp is not None and tp.transport is CANTransport.RAW:
@@ -592,6 +661,17 @@ class MPPSCable(ECU_DLL_IO, Cable):
         frame (ff/01 <status> <data...>), NOT length-prefixed. A total silence (an
         unplugged / unacked ECU, which hangs the firmware) returns None and sets
         self.unresponsive - the uniform "no response" every caller handles the same."""
+        if self.opened == "KLine":
+            # K-line: no cable length-framing - accumulate until the bus goes idle, then
+            # strip the KWP header/checksum so the caller gets plain service bytes (like the
+            # ISO-TP payload on CAN). A 7F..78 "response pending" is waited out, as on CAN.
+            first = timeout if timeout else self._kl_read[0]
+            while True:
+                stripped = self._kline_strip(self.read_kline(first, *self._kl_read[1:]))
+                if stripped is not None and len(stripped) >= 3 \
+                        and stripped[0] == 0x7F and stripped[2] == 0x78:
+                    continue                     # negative "response pending": keep waiting
+                return stripped
         timeout_ms = int(timeout * 1000) if timeout else DEFAULT_READ_TIMEOUT_MS
         deadline = time.monotonic() + timeout_ms / 1000.0
         if self._transport is not None and self._transport.transport is CANTransport.RAW:
@@ -629,6 +709,51 @@ class MPPSCable(ECU_DLL_IO, Cable):
                 return None
             time.sleep(0.001)
         return self.AM_Read(n)
+
+    def read_kline(self,
+        first_timeout: float = 0.6,   # s to wait for the FIRST byte (covers fast-init wake ~50ms
+                                      #   + ECU P2 response time; generous for a slow init too)
+        idle_gap: float = 0.04,       # s of RX silence that marks the frame complete (10400 baud ->
+                                      #   ~1ms/byte, so 40ms with no new byte = end of message)
+        max_total: float = 1.5,       # s hard cap on the whole accumulate
+    ) -> bytes:
+        """Read one K-line response by ACCUMULATING bytes until the bus goes idle.
+
+        Unlike CAN (ISO-TP, length-prefixed by the cable), a K-line KWP frame arrives as raw
+        bytes with no length framing from the cable, at ~1ms/byte, and only AFTER the cable has
+        done the half-duplex init/send. A bare AM_Read() reads the USB queue immediately and
+        returns nothing. So: wait up to `first_timeout` for the first byte, then drain the queue
+        until `idle_gap` of silence (or `max_total`). Returns all bytes received (b"" if none).
+        The caller strips the KWP header/checksum (see the 8DS driver's _kwp_strip)."""
+        start = time.monotonic()
+        while self.AM_GetQueue() == 0:                       # wait for the first byte to land
+            if time.monotonic() - start > first_timeout:
+                return b""
+            time.sleep(0.002)
+        buf = bytearray()
+        last = time.monotonic()
+        while True:
+            n = self.AM_GetQueue()
+            if n:
+                buf += self.AM_Read(n)
+                last = time.monotonic()
+            elif (time.monotonic() - last > idle_gap        # frame complete (RX idle)
+                  or time.monotonic() - start > max_total): # or safety cap
+                break
+            else:
+                time.sleep(0.002)
+        return bytes(buf)
+
+    def kline_fast_init(self, message: bytes,
+                        init_const: int | None = None) -> bytes | None:
+        "K-line fast-init wake pulse + send `message` (25 01). See Cable.kline_fast_init."
+        ic = self._kl_init_const if init_const is None else (init_const & 0xFF)
+        self.CleanBusy()
+        self.AM_Write(TXCANFrame.kwp_init_2501(self._kline_frame(bytes(message)), init_const=ic))
+        raw = self.read_kline(*self._kl_read)
+        self.tracer.string(f"kline_fast_init raw rx: {raw.hex(' ') if raw else '(none)'}",
+                           TraceLevel.INFO)
+        return self._kline_strip(raw)
 
     def read_queue_len(self) -> int:
         return self.AM_GetQueue()
@@ -947,7 +1072,12 @@ class MPPSCable(ECU_DLL_IO, Cable):
                 )
                 self.dll = dll
                 self.dll_name = dll_name
-                self.AM_SetLatencyTimer()
+                # 1ms, not the 10ms default: the FTDI latency timer is how long the chip waits
+                # before flushing a partial USB packet. On a request/response bus read (one 0x23 per
+                # block, ~10k blocks for a 2MB dump) the response tail (<62 bytes) waits out this timer
+                # EVERY round-trip, so 10ms -> ~100s of pure latency. 1ms is the safe FTDI minimum and
+                # roughly halves the dump time. (genuine MPPS uses 10ms; we read far more per session.)
+                self.AM_SetLatencyTimer(1)
                 # Ap02 application firmware gates its bus commands on the 0x26
                 # checksum flag (see checksum_unlock). Not sent to the bootloader
                 # (0xAA) or to Ap03 (0x5A), whose firmware is unanalysed.
@@ -1221,7 +1351,16 @@ class MPPSCable(ECU_DLL_IO, Cable):
     def AM_Read(self,
         length: int = 0x8000, # bytes to read; DLL de-scrambles internally. 1..0x8000
     ) -> bytes:
-        "Read up to `length` bytes from the cable; returns the bytes actually read."
+        """Read up to `length` bytes from the cable; returns the bytes actually read.
+
+        ISO-TP READ-LENGTH LIMIT (cable firmware, not this DLL): for the ISO-TP transport
+        modes 2/3/7/8 the firmware RX reassembler (CanRx_Dispatch_ByTransportMode) reads the
+        First Frame length from the LOW byte only (the 12-bit length's top nibble is dropped),
+        so a reassembled message is capped at 0xFF = 255 bytes; a longer response truncates.
+        Mode 9 prefixes a full 16-bit length and is not capped this way; raw mode 6 is per-frame.
+        AM_Read itself buffers up to 0x8000 - the 255-byte cap is the firmware's, for modes 2/3/7/8.
+        Practical effect: a service 0x23 read (response = 1 SID + N data) stays safe while N <= 0xFB
+        (the ECU's own max), since 0xFB -> 252 bytes < 255."""
         dll = self._loaded
         if not dll:
             raise RuntimeError("no cable loaded")
