@@ -248,11 +248,11 @@ def _process_memory_mb() -> Optional[float]:
 
 # Trace table columns (render_trace maps each list-of-strings positionally onto these).
 TRACE_COL_SPEC = {
-    "Time": (60,  False, "center"),
-    "ID": (80,  False, "w"),
-    "Data": (200,  False, "w"),
-    "Direction": (80,  False, "center"),
-    "Decode": (200,  True, "w"),
+    "Time":         (60,  False, "center"),
+    "ID":           (80,  False, "w"),
+    "Data":         (200,  False, "w"),
+    "Direction":    (80,  False, "center"),
+    "Decode/Log":   (1000,  False, "w"),
 }
 
 _PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -515,8 +515,10 @@ class HostUI:
         self.lbl_info = ttk.Label(self.root, text="", anchor="w", padding=(6, 0))
         self.lbl_info.pack(side="bottom", fill="x")
 
-        # ---- main split: left tabs | right trace ---------------------
-        main = ttk.PanedWindow(self.root, orient="horizontal")
+        # ---- main split: fixed-width left tabs | trace fills the rest -----
+        # A plain Frame (not a PanedWindow) so the left notebook keeps its natural content
+        # width and the wide trace can't crush it - the trace gets all the stretch.
+        main = ttk.Frame(self.root)
         main.pack(side="top", fill="both", expand=True, padx=6, pady=6)
 
         nb = ttk.Notebook(main)
@@ -539,18 +541,18 @@ class HostUI:
         # op worker thread can read them without touching Tk.
         opts = ttk.LabelFrame(prog_tab, text="Options", padding=4)
         opts.pack(side="top", fill="x", pady=(4, 0))
-        self.opt_speed = self._radio_group(opts, 0, SPEED_OPTIONS, "opt_speed")
-        self.opt_data = self._radio_group(opts, 1, DATA_OPTIONS, "opt_data")
-        self.opt_comms = self._radio_group(opts, 2, COMMS_OPTIONS, "opt_comms")
+        self.opt_speed = self._radio_group(opts, 0, 0, SPEED_OPTIONS, "opt_speed")
+        self.opt_data = self._radio_group(opts, 0, 1, DATA_OPTIONS, "opt_data")
+        self.opt_comms = self._radio_group(opts, 1, 0, COMMS_OPTIONS, "opt_comms")
         self.var_security = tk.BooleanVar(value=True)
         self.opt_security = True
         self.var_security.trace_add(
             "write", lambda *_: setattr(self, "opt_security", self.var_security.get()))
         self.chk_security = ttk.Checkbutton(opts, text=SECURITY_CAPTION, variable=self.var_security)
-        self.chk_security.grid(row=1, column=0, columnspan=3, sticky="w", padx=4, pady=(4, 0))
+        self.chk_security.grid(row=1, column=1, sticky="w", padx=4, pady=(4, 0))
         ToolTip(self.chk_security, SECURITY_HELP)
         self._option_controls["opt_security"] = [self.chk_security]
-        main.add(nb, weight=1)
+        nb.pack(side="left", fill="y")              # natural content width; does not stretch
 
         # Title shows the row count and process memory: "Trace (12,345 rows, 30 MB)".
         trace_frame = self.trace_frame = ttk.LabelFrame(main, text="Trace (0 rows)", padding=4)
@@ -561,7 +563,7 @@ class HostUI:
             selectmode="extended",       # click / Ctrl-click / Shift-click multi-select
         )
         for label, (width, stretch, anchor) in TRACE_COL_SPEC.items():
-            self.trace.heading(label, text=label)
+            self.trace.heading(label, text=label, anchor=anchor)   # header aligns with its column
             self.trace.column(
                 label,
                 width=width,
@@ -570,20 +572,26 @@ class HostUI:
                 anchor=anchor,
             )
         tsb = ttk.Scrollbar(trace_frame, orient="vertical", command=self.trace.yview)
-        self.trace.configure(yscrollcommand=tsb.set)
-        self.trace.pack(side="left", fill="both", expand=True)
-        tsb.pack(side="right", fill="y")
-        main.add(trace_frame, weight=2)
+        hsb = ttk.Scrollbar(trace_frame, orient="horizontal", command=self.trace.xview)
+        self.trace.configure(yscrollcommand=tsb.set, xscrollcommand=hsb.set)
+        # grid (not pack) so the vertical + horizontal scrollbars share the bottom-right corner;
+        # the horizontal bar engages when the trace pane is narrower than the total column width.
+        self.trace.grid(row=0, column=0, sticky="nsew")
+        tsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        trace_frame.rowconfigure(0, weight=1)
+        trace_frame.columnconfigure(0, weight=1)
+        trace_frame.pack(side="left", fill="both", expand=True, padx=(6, 0))   # takes all the stretch
 
         # Copy support: Ctrl-C / Ctrl-A, plus a right-click menu (tab-separated cols).
         self._attach_tree_menu(self.trace, "Trace", self._clear_trace)
 
-    def _radio_group(self, parent, column: int, spec: tuple, attr: str) -> int:
-        """One Mpps.exe-style option group (RdSpeed / RdData / RdComms). Keeps
-        self.<attr> as a plain int mirror of the selection; returns the default."""
+    def _radio_group(self, parent, row: int, column: int, spec: tuple, attr: str) -> int:
+        """One Mpps.exe-style option group (RdSpeed / RdData / RdComms) at grid (row, column).
+        Keeps self.<attr> as a plain int mirror of the selection; returns the default."""
         title, items, default, help_text = spec
         grp = ttk.LabelFrame(parent, text=title, padding=4)
-        grp.grid(row=0, column=column, sticky="nw", padx=4)
+        grp.grid(row=row, column=column, sticky="nw", padx=4, pady=(0, 4))
         var = tk.IntVar(value=default)
         var.trace_add("write", lambda *_: setattr(self, attr, var.get()))
         buttons = []
