@@ -9,7 +9,7 @@ range (the carmaker's badge does not change them):
       * 8F3 family  (Fiat / Alfa / Lancia; MPPS drivers F007/F009/F011/F018/F021/
         F022) - key_lvl62 and friends.
       * 603 family  (GM / Opel / Suzuki 1.3 CDTI; drivers O006/O007) - key_603.
-      * Suzuki 8DS  (33920-60P01, 8-series firmware) - key_8ds_2byte: a 2-byte seed/key
+      * Suzuki 8DS.P329  (33920-60P01, 8-series firmware) - key_8DS.P329_2byte: a 2-byte seed/key
         the firmware itself carries (shared with the 8F3 image), not a donor-DLL algorithm.
 
   BOOT LOADER (CPU-tied) - the raw boot-mode protocol that uploads flash loader code
@@ -53,11 +53,11 @@ def rotl8(b, n):
 #   boot_calc_key 8 rounds  8F3 boot engine Boot_Unlock_CalcKey @0x403e6c      (raw 12/13 boot unlock)
 # key_lvl01_alt / key_lvl05 / key_lvl09(p2=1) are 8F3 firmware reconstructions not yet pinned to a
 # specific driver DLL.
-#   key_8ds_2byte  3 rounds  8DS fw Kwp_SecurityAccess_CalcKey_8DS_2byte @0x4788 (== 8F3 fw @0x47B4)
-#                            SUZUKI 8DS (33920-60P01), KWP 27 01/02, 2-BYTE seed/key. SOLVED.
-# The 8DS returns a 2-BYTE seed (0x5142) that matches NO 4-byte donor DLL - because its key is NOT a
-# donor algorithm at all: it is the 8-series FIRMWARE's own 2-byte transform, present in both the 8DS
-# and 8F3 images and used when (*(u8)(_DAT_40000cb4+0x9d) & 0xf) == 3 (the 8DS's runtime config).
+#   key_8DS.P329_2byte  3 rounds  8DS.P329 fw Kwp_SecurityAccess_CalcKey_8DS.P329_2byte @0x4788 (== 8F3 fw @0x47B4)
+#                            SUZUKI 8DS.P329 (33920-60P01), KWP 27 01/02, 2-BYTE seed/key. SOLVED.
+# The 8DS.P329 returns a 2-BYTE seed (0x5142) that matches NO 4-byte donor DLL - because its key is NOT a
+# donor algorithm at all: it is the 8-series FIRMWARE's own 2-byte transform, present in both the 8DS.P329
+# and 8F3 images and used when (*(u8)(_DAT_40000cb4+0x9d) & 0xf) == 3 (the 8DS.P329's runtime config).
 # That is why the whole donor survey came up empty - the right source was the ECU firmware, which we
 # now have. VERIFIED seed 0x5142 -> key 0x7492 (the on-car 67 01 51 42). (For the record, the donor
 # hunt: O006 602/3 CAN = the only 27 donor, 4-byte key_603; O002/O007 K-Line = no SecurityAccess.)
@@ -107,7 +107,7 @@ def _lehmer_ab(x):            # @0x43F8:  x*0xAB mod 0x763D
     return _s16(s + 0x763D) if s < 0 else s
 
 
-# Origin: this Lehmer construction is the 8DS firmware's 4-byte SecurityAccess key for seed_len=4 modes
+# Origin: this Lehmer construction is the 8DS.P329 firmware's 4-byte SecurityAccess key for seed_len=4 modes
 # (any mode != 3), = Kwp_SA_CalcKey_4byte_Lehmer @0x4548 in S13_9DE0.ori with consts 0x1759/0x1215. It is
 # the key kwp_sid_27 uses for a MODE-0 unlock in normal comms (+0xB7 == 1), i.e. the coding-mode re-code
 # path (_can_enable_kline_mode0 calls it with seed_len=4). session_nibble=5 swaps to the 0x1454/0x212 pair.
@@ -124,7 +124,7 @@ def key_lvl01_alt(seed, session_nibble=1):
 # ---- Level 0x09 (p2=1) / level 0x01 programming-variant (p2=2)  (@0x489C) ----
 # key_lvl09(seed, p2=2) is bit-exact to the Fiat KWP CalcKey shared by F010 (@0x403d6c,
 # disassembly-verified) and F012 (@0x403cb4) - identical twins, both 4-byte seed. This is
-# the Suzuki 8DS's twin-by-hardware but WRONG-by-OEM key; the 8DS uses key_603, so its driver
+# the Suzuki 8DS.P329's twin-by-hardware but WRONG-by-OEM key; the 8DS.P329 uses key_603, so its driver
 # imports that, not this. (The low 16 bits of a p2=2 key are always 0x6927.)
 def key_lvl09(seed, p2=1):
     uv = 0xB1C83754 if p2 == 1 else 0xA1C86927
@@ -162,18 +162,18 @@ def key_lvl05(seed):
     return ((_crc1929(arr1) << 16) | (_crc1929(arr2) & 0xffff)) & M
 
 
-# ---- Suzuki 8DS 2-byte SecurityAccess key (the 8DS answer) ----
-# Lifted from the 8DS firmware S13_9DE0.ori: Kwp_SecurityAccess_CalcKey_8DS_2byte @0x4788, the
+# ---- Suzuki 8DS.P329 2-byte SecurityAccess key (the 8DS.P329 answer) ----
+# Lifted from the 8DS.P329 firmware S13_9DE0.ori: Kwp_SecurityAccess_CalcKey_8DS.P329_2byte @0x4788, the
 # routine kwp_sid_27 (@0x10BC8) calls on requestSeed to fill the expected key. It is the SAME
-# function as the 8F3 firmware @0x47B4 (identical 6-byte table + 3 rounds) - the 8DS is just the
+# function as the 8F3 firmware @0x47B4 (identical 6-byte table + 3 rounds) - the 8DS.P329 is just the
 # 8F3 codebase configured for a 2-BYTE seed, selected at runtime by the mode-3 nibble. So on the
-# 8DS, THIS - not key_603 - is the live SecurityAccess L1 transform. 16-bit seed -> 16-bit key.
+# 8DS.P329, THIS - not key_603 - is the live SecurityAccess L1 transform. 16-bit seed -> 16-bit key.
 # VERIFIED: seed 0x5142 -> key 0x7492 (matches the on-car 67 01 51 42 exchange).
 def key_8ds_2byte(seed):
-    """Suzuki 8DS 2-byte SecurityAccess seed->key (firmware @0x4788; 8F3 twin @0x47B4). Three
+    """Suzuki 8DS.P329 2-byte SecurityAccess seed->key (firmware @0x4788; 8F3 twin @0x47B4). Three
     rounds over the 6-byte const table @0x19910. `seed` is the 16-bit value from 67 01 <hi><lo>;
     returns the 16-bit key to send as 27 02 <hi><lo>. Verified 0x5142 -> 0x7492."""
-    TAB = (0xC1, 0x70, 0x07, 0x21, 0x02, 0x02)   # DAT_00019910 (identical in the 8DS and 8F3)
+    TAB = (0xC1, 0x70, 0x07, 0x21, 0x02, 0x02)   # DAT_00019910 (identical in the 8DS.P329 and 8F3)
     p = seed & 0xFFFF                            # mode-3 seed width is 2 bytes
     u4 = p >> 8                                  # (int)seed >> 8 == high byte (seed is 16-bit)
     u3 = 0
@@ -195,9 +195,9 @@ def key_8ds_2byte(seed):
 # below. key_603 is a byte-for-byte reimplementation of O006 Uds_SecurityAccess_CalcKey_603
 # (@0x403e28), decompile-checked 2026-11-15. O006's Uds_SecurityAccess_27 (@0x403d30) reads
 # a 4-BYTE seed (response bytes 2..5, big-endian) and sends a 4-byte key.
-# NOTE for the Suzuki 8DS (8-series): despite sharing this OEM platform, the 8DS does NOT use
+# NOTE for the Suzuki 8DS.P329 (8-series): despite sharing this OEM platform, the 8DS.P329 does NOT use
 # key_603. On the car 27 01 returns a 2-BYTE seed (67 01 51 42); its key is the 8-series firmware's
-# own 2-byte transform key_8ds_2byte (above, verified from the 8DS image), NOT this 4-byte 603 key.
+# own 2-byte transform key_8DS.P329_2byte (above, verified from the 8DS.P329 image), NOT this 4-byte 603 key.
 # key_603 stays correct for the 4-byte O006 602/3 CAN ECUs. Still no captured 603 seed/key pair.
 BIT31_XOR = 0x00000000          # DAT_004144a4 (reads 0 statically; verify on HW)
 NOBIT_XOR = 0xF217984E
@@ -255,7 +255,7 @@ def boot_calc_key(seed):
 
 
 def coding_mode_key(seed):
-    """8DS CODING-MODE (mode 0) entry key - the 4-byte seed->key for the boot-time CAN challenge-
+    """8DS.P329 CODING-MODE (mode 0) entry key - the 4-byte seed->key for the boot-time CAN challenge-
     response that drops the ECU into coding mode (CodingMode_CalcKey @0x4808 in S13_9DE0.ori). The
     ECU boots listening for `8F 54 62 98 AC DF E2 00`, replies `F8 EF D5 12 <seed>`, and expects
     `8E 65 73 BB <key>` where key = coding_mode_key(seed); matching it sets the mode nibble to 0,
@@ -272,8 +272,8 @@ def coding_mode_key(seed):
 
 
 def key_mode0_6round(seed):
-    """8DS MODE-0 SecurityAccess key for the +0xB7 != 1 comms state (Kwp_SA_CalcKey_Mode0_6round @0x45C4 in
-    the 8DS firmware S13_9DE0.ori; kwp_sid_27 @0x10BC8 selects it on the LAB_00011110 path when the mode
+    """8DS.P329 MODE-0 SecurityAccess key for the +0xB7 != 1 comms state (Kwp_SA_CalcKey_Mode0_6round @0x45C4 in
+    the 8DS.P329 firmware S13_9DE0.ori; kwp_sid_27 @0x10BC8 selects it on the LAB_00011110 path when the mode
     nibble (*(calib+0x9D) & 0xf) == 0). 4-byte seed/key, 6 rounds. CAVEAT: in NORMAL comms (+0xB7 == 1) a
     mode-0 unlock instead uses the Lehmer key_lvl01_alt (= Kwp_SA_CalcKey_4byte_Lehmer @0x4548) - that is the
     path the coding-mode re-code hits, so _can_enable_kline_mode0 uses key_lvl01_alt, not this. This 6-round
@@ -293,14 +293,14 @@ if __name__ == "__main__":
     for s, k in [(0x449467D6, 0x2F03778A), (0x78E2C6D4, 0x8FFCE3CC)]:
         g = key_lvl62(s)
         print(f"  seed {s:08X} -> key {g:08X}  want {k:08X}  {'OK' if g == k else 'FAIL'}")
-    print("\nSuzuki 8DS 2-byte SecurityAccess - VERIFIED (from 8DS firmware @0x4788):")
+    print("\nSuzuki 8DS.P329 2-byte SecurityAccess - VERIFIED (from 8DS.P329 firmware @0x4788):")
     g = key_8ds_2byte(0x5142)
     print(f"  seed 5142 -> key {g:04X}  want 7492  {'OK' if g == 0x7492 else 'FAIL'}"
           f"   (on-car 67 01 51 42 -> send 27 02 {g >> 8:02X} {g & 0xff:02X})")
     demo = 0x12345678
     print(f"\nboot_calc_key({demo:08X}) = {boot_calc_key(demo):08X}")
     print(f"key_603({demo:08X})       = {key_603(demo):08X}")
-    print("\n8DS coding-mode entry + mode-0 SecurityAccess (firmware reconstructions):")
+    print("\n8DS.P329 coding-mode entry + mode-0 SecurityAccess (firmware reconstructions):")
     print(f"  coding_mode_key({demo:08X})  = {coding_mode_key(demo):08X}   (CodingMode_CalcKey @0x4808)")
     print(f"  key_lvl01_alt({demo:08X})    = {key_lvl01_alt(demo):08X}   (mode-0 SA, normal comms @0x4548)")
     print(f"  key_mode0_6round({demo:08X}) = {key_mode0_6round(demo):08X}   (mode-0 SA, +0xB7!=1 @0x45C4)")

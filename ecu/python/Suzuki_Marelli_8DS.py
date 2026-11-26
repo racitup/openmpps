@@ -1,7 +1,7 @@
 """
-Suzuki_Marelli_8DS - Marelli 8DS ECU (Suzuki Swift).
+Suzuki_Marelli_8DS - Marelli 8DS.P3 ECU (Suzuki Swift).
 
-Findings (originally assumptions; now settled against the 8DS firmware S13_9DE0.ori):
+Findings (originally assumptions; now settled against the 8DS.P329 firmware S13_9DE0.ori):
  - The CAN Network IDs and identify DIDs match the Suzuki Marelli 6-series (0x7E0/0x7E8, KWP) - CONFIRMED.
  - The security key is NOT the 6-series (O006/key_603) algorithm. It is the 8DS firmware's OWN
    2-byte SecurityAccess transform (= the 8F3 firmware's key @0x47B4), reimplemented as
@@ -576,7 +576,7 @@ def _kline_flash_read(cable, progress=None) -> bytes:
     """Full 2 MB PHYSICAL flash read over K-LINE - the only in-circuit path that reads real flash, via
     the 36 23 upload-read that exists only when +0x154 == 1 (classic KWP, i.e. K-line).
 
-    *** CURRENTLY BLOCKED on this ECU: the 8DS does not answer K-line because its calibration K-line-
+    *** CURRENTLY BLOCKED on this ECU: the 8DS.P329 does not answer K-line because its calibration K-line-
     enable bit (`*(calib+0x9E)&1`) is clear, so kline_rx_enabled @0x40000cf8 is never set - see the block
     comment above. It cannot be enabled over CAN. This function is kept for a bench/unit where K-line IS
     enabled (calib bit set + companion up), where the sequence is valid. ***
@@ -653,7 +653,266 @@ def _kline_flash_read(cable, progress=None) -> bytes:
         cable.close_kline()
 
 
+# -- CalcKey ORACLE HARVEST (coding-key recovery) --------------------------------------------
+# When the ECU answers the coding trigger it computes DAT_40000c38 = CalcKey(seed) and stores it in SRAM.
+# VERIFIED: 0x40000c38 is written ONLY by CodingMode_SendFrame_SeedAck and read ONLY by MatchRxFrame -
+# nothing in normal operation touches it. So we never need to know CalcKey: reset -> trigger -> capture the
+# challenge seed -> let the coding window time out -> read 0xC38 back over normal CAN. Each (seed, key) pair
+# is a free oracle sample; a handful lets Z3 recover the car's CalcKey constants offline (the P329 donor
+# gives the algorithm's structure; only the four constants moved on a P3xx build).
+CODING_KEY_ADDR  = 0x0C38     # DAT_40000c38 = CalcKey(seed), effective SRAM addr; readable via 0x23 (SA-gated)
+PHASE2_TIMEOUT_S = 18.0       # wait out the coding phase-2 window (~15s) + boot before the diag read (bench-tune)
+N_CODING_PAIRS   = 5          # how many (seed, key) pairs read() harvests
+
+
+def _collect_coding_pair(cable, tracer):
+    """Harvest ONE (seed, key) oracle pair. Reset into the coding boot window, spam the trigger and catch the
+    ECU's challenge `F8 EF D5 12 <seed>` (the ECU has now stored CalcKey(seed) at 0x40000c38). Send NO key;
+    wait out the phase-2 window + boot, then read 0xC38 back over normal CAN. Returns (seed, key) or None."""
+    _can_ecu_reset(cable, tracer)                            # 11 01 -> reboot into the coding window
+    seed = None
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+    try:
+        deadline = time.monotonic() + CODING_WINDOW_S
+        while seed is None and time.monotonic() < deadline:
+            cable.write(CODING_TRIGGER)                      # raw 8-byte enter-coding request
+            frame = cable.read(0.05)
+            if frame and frame[:4] == CODING_CHAL_PFX and len(frame) >= 8:
+                seed = int.from_bytes(frame[4:8], "big")
+            time.sleep(0.1)
+    finally:
+        cable.close_can()
+    if seed is None:
+        if tracer:
+            tracer.string("coding pair: no challenge (F8 EF D5 12 ..) - missed the boot window", TraceLevel.ERROR)
+        return None
+    if tracer:
+        tracer.string(f"coding pair: seed {seed:#010x} captured; waiting {PHASE2_TIMEOUT_S:.0f}s for the window "
+                      f"to time out + boot, then reading CalcKey(seed) @{CODING_KEY_ADDR:#06x}", TraceLevel.INFO)
+    time.sleep(PHASE2_TIMEOUT_S)                             # phase 2 (~15s) must expire -> normal comms resumes
+    uds = UdsClient(cable, kwp=True)
+    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0)
+    try:
+        uds.tester_present()
+        uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
+        key = int.from_bytes(uds.read_memory_by_address(CODING_KEY_ADDR, 4), "big")
+    finally:
+        cable.close_can()
+    return seed, key
+
+
+N_CODING_DUMPS = 5            # (seed, SRAM-dump) samples; 5 over-determines the key offset (160 bits > 128)
+
+
+def _collect_coding_dump(cable, tracer, progress=None):
+    """One (seed, 80 KB SRAM dump) sample for LOCATING the CalcKey-output variable in this build (the donor's
+    0xC38 reads zero on the car - the global moved, as the eSCI tables did). Reset -> trigger -> capture the
+    challenge seed -> wait out the window -> dump the SRAM window. Returns (seed, dump) or None."""
+    _can_ecu_reset(cable, tracer)                           # 11 01 -> reboot into the coding window
+    seed = None
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+    try:
+        deadline = time.monotonic() + CODING_WINDOW_S
+        while seed is None and time.monotonic() < deadline:
+            cable.write(CODING_TRIGGER)
+            frame = cable.read(0.05)
+            if frame and frame[:4] == CODING_CHAL_PFX and len(frame) >= 8:
+                seed = int.from_bytes(frame[4:8], "big")
+            time.sleep(0.1)
+    finally:
+        cable.close_can()
+    if seed is None:
+        if tracer:
+            tracer.string("coding dump: no challenge (F8 EF D5 12 ..) - missed the boot window", TraceLevel.ERROR)
+        return None
+    if tracer:
+        tracer.string(f"coding dump: seed {seed:#010x}; waiting {PHASE2_TIMEOUT_S:.0f}s then dumping 80 KB SRAM",
+                      TraceLevel.INFO)
+    time.sleep(PHASE2_TIMEOUT_S)                            # phase 2 must expire -> normal comms resumes
+    dump = _can_ram_read(cable, progress)                  # 0..0x14000 (SA + 0x23 loop)
+    return seed, dump
+
+
+# --- (seed, key) PAIR HARVESTER (crack the car's CalcKey offline) ---------------------------------
+# The car build moved the CalcKey-output global from the donor's 0xC38 to 0x0D2C (mirror 0x9050):
+# confirmed seed-dependent (stable within a boot, differs per seed; the donor's 5-round algo does NOT
+# reproduce it, so this build reshaped CalcKey). We can't read it during the blocking boot window, but
+# AFTER the window 0x0D2C still holds CalcKey(seed) for the seed we just captured - a free oracle pair.
+# Harvest N pairs, then recover the algorithm offline (test affine-over-GF(2) first; else iterated ARX).
+# All seed-derived words found in the dumps (stable within a boot, differ per seed). 0x0D2C (mirror
+# 0x9050) is the prime key candidate; the rest are harvested too in case the real comparison value is
+# one of them. Record format per boot: [seed:4 BE] then one [val:4 BE] per address, in THIS order.
+HARVEST_ADDRS = (0x0D2C, 0x0D30, 0x105C, 0x1060, 0x1064, 0x5094, 0x9050, 0x9060)
+HARVEST_N     = 40             # pairs to collect (>=33 lets a GF(2)-affine key be solved exactly)
+
+
+def harvest_pairs(cable, progress=None) -> bytes:
+    """Collect HARVEST_N oracle samples to crack the car's CalcKey. Each loop: reset into the coding
+    window, trigger, capture the ECU's `F8 EF D5 12 <seed>` challenge (ECU now stores the seed-derived
+    values), wait out the window, then 0x23-read 4 bytes at each HARVEST_ADDRS entry. Returns one record
+    per boot: [seed:4 BE] + [val:4 BE] per address (BE), in HARVEST_ADDRS order. Cable may hang if a read
+    lands in the boot window - power-cycle and raise PROBE_FIRST_DELAY_S."""
+    tracer = getattr(cable, "tracer", None)
+    out = bytearray()
+    got = 0
+    for i in range(HARVEST_N):
+        if progress:
+            progress(i, HARVEST_N)
+        seed = None
+        try:
+            _can_ecu_reset(cable, tracer)                       # 11 01 -> reboot into the coding window
+            cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+            try:
+                deadline = time.monotonic() + CODING_WINDOW_S
+                while seed is None and time.monotonic() < deadline:
+                    cable.write(CODING_TRIGGER)
+                    frame = cable.read(0.05)
+                    if frame and frame[:4] == CODING_CHAL_PFX and len(frame) >= 8:
+                        seed = int.from_bytes(frame[4:8], "big")
+                    time.sleep(0.1)
+            finally:
+                cable.close_can()
+            if seed is None:
+                if tracer:
+                    tracer.string(f"[{i + 1}] no challenge - missed the window, retrying", TraceLevel.ERROR)
+                continue
+            time.sleep(PROBE_FIRST_DELAY_S)                     # let the window expire (hang if read too early)
+            uds = UdsClient(cable, kwp=True)
+            cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
+            try:
+                uds.tester_present()
+                uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)
+                vals = [int.from_bytes(uds.read_memory_by_address(a, 4), "big") for a in HARVEST_ADDRS]
+            finally:
+                cable.close_can()
+        except Exception as e:                                 # noqa: BLE001 - one bad boot must not kill the run
+            if tracer:
+                tracer.string(f"[{i + 1}] error {e!r} - continuing", TraceLevel.ERROR)
+            continue
+        out += seed.to_bytes(4, "big") + b"".join(v.to_bytes(4, "big") for v in vals)
+        got += 1
+        if tracer:
+            tracer.string(f"[{got:2d}/{HARVEST_N}] seed {seed:#010x}: "
+                          + " ".join(f"{a:#06x}={v:08x}" for a, v in zip(HARVEST_ADDRS, vals)), TraceLevel.INFO)
+    if progress:
+        progress(HARVEST_N, HARVEST_N)
+    if tracer:
+        tracer.string(f"--- harvested {got}/{HARVEST_N} (seed,key) pairs; save + send the blob ---",
+                      TraceLevel.INFO)
+    return bytes(out)
+
+
+# --- SAME-BOOT KEY PROBE (catch the CalcKey output in the slice right after the boot window) ---
+# The handshake runs in a BLOCKING boot superloop (CodingMode_BootEntry_SetMode0 polls the CAN mailbox
+# via FUN_00013e94); no UDS 0x23 is serviced until it exits. The donor stores CalcKey(seed) at 0xC38,
+# but that reads 0 on the car (same global layout, yet never written -> the car build doesn't persist
+# there). If instead it writes the key to a nearby slot the app soon overwrites, a single late read
+# misses it. So sample the coding region REPEATEDLY from the earliest moment UDS answers. Window
+# 0x0B80..0x0E000 holds every coding global + the varying candidates (0xc4ex / 0xc8xx / 0xdc38) and is
+# all the non-zero data worth watching here; it reads in ~0.25s so we can snapshot it ~1-2x/second.
+# WARNING: the first 0x23 while the ECU is STILL in the boot window gets no ACK -> the MPPS firmware
+# HANGS (power-cycle the cable). PROBE_FIRST_DELAY_S is tuned to land just after the window; raise it
+# if the cable hangs, lower it to catch the key earlier.
+PROBE_REGION        = (0x0B80, 0x0E000)   # effective SRAM window to snapshot each pass
+PROBE_FIRST_DELAY_S = 4.0                 # wait after seed capture before the first read (just past the window)
+PROBE_SAMPLES       = 14                  # number of snapshots
+PROBE_INTERVAL_S    = 0.6                 # gap between snapshots
+PROBE_WATCH         = (0x0C38, 0x0DC38, 0x0C4EC, 0x0C4F4, 0x0C504, 0x0C50C,
+                       0x0C8BC, 0x0C8C0, 0x0C8D4, 0x0C8EC, 0x0C8F0, 0x0C908)  # offsets traced each pass
+
+
+def probe_key(cable, progress=None) -> bytes:
+    """EXPERIMENT (wired to read()): catch the coding key live. Reset -> trigger -> capture the seed, then
+    repeatedly 0x23-read the coding SRAM region (PROBE_REGION), tracing PROBE_WATCH each pass, to see if any
+    word briefly holds a seed-dependent value (= CalcKey(seed)) before being overwritten. Returns
+    [seed:4 BE][start:4 BE][end:4 BE][snapshot]*N for offline analysis. The cable may HANG if the first read
+    lands inside the boot window - power-cycle it and raise PROBE_FIRST_DELAY_S."""
+    tracer = getattr(cable, "tracer", None)
+    _can_ecu_reset(cable, tracer)                           # 11 01 -> reboot into the coding window
+    seed = None
+    cable.open_can(BAUD, tp.RAW, BOOT_RX, BOOT_TX, delay=0, cf_separation=0)
+    try:
+        deadline = time.monotonic() + CODING_WINDOW_S
+        while seed is None and time.monotonic() < deadline:
+            cable.write(CODING_TRIGGER)
+            frame = cable.read(0.05)
+            if frame and frame[:4] == CODING_CHAL_PFX and len(frame) >= 8:
+                seed = int.from_bytes(frame[4:8], "big")
+            time.sleep(0.1)
+    finally:
+        cable.close_can()
+    if seed is None:
+        if tracer:
+            tracer.string("probe: no challenge (F8 EF D5 12 ..) - missed the boot window", TraceLevel.ERROR)
+        return b""
+    start, end = PROBE_REGION
+    if tracer:
+        tracer.string(f"probe: seed {seed:#010x}; sampling {start:#06x}..{end:#06x} x{PROBE_SAMPLES} from "
+                      f"+{PROBE_FIRST_DELAY_S:.0f}s - watch for a word that equals CalcKey(seed)", TraceLevel.INFO)
+    time.sleep(PROBE_FIRST_DELAY_S)                         # land just past the window (cable hangs if too early)
+    out = bytearray(seed.to_bytes(4, "big") + start.to_bytes(4, "big") + end.to_bytes(4, "big"))
+    uds = UdsClient(cable, kwp=True)
+    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
+    try:
+        uds.tester_present()
+        uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
+        for s in range(PROBE_SAMPLES):
+            snap = bytearray()
+            addr = start
+            while addr < end:
+                nby = min(READ_CHUNK, end - addr)
+                snap += uds.read_memory_by_address(addr, nby)       # 23 <addr:3> <len:1>
+                addr += nby
+            out += snap
+            if tracer:
+                vals = " ".join(f"{off:#06x}={int.from_bytes(snap[off - start:off - start + 4], 'big'):08x}"
+                                for off in PROBE_WATCH)
+                tracer.string(f"  [{s + 1:2d}] {vals}", TraceLevel.INFO)
+            if progress:
+                progress(s + 1, PROBE_SAMPLES)
+            uds.tester_present()                                    # keep the session + pace the sampling
+            time.sleep(PROBE_INTERVAL_S)
+    finally:
+        cable.close_can()
+    if tracer:
+        tracer.string("--- probe done; save + send the blob if any watch word went non-zero ---", TraceLevel.INFO)
+    return bytes(out)
+
+
 def read(cable, progress=None) -> bytes:
+    """*** CalcKey-OUTPUT LOCATOR (temporary read(); the real flash read is read_proper) ***
+    The donor's CalcKey-output address (0xC38) reads zero on this P3xx build, so the variable moved. This
+    captures N_CODING_DUMPS (seed, full-80 KB-SRAM) samples - trigger the handshake (ECU computes CalcKey(seed)
+    somewhere in SRAM), then dump SRAM. Returns [seed:4 BE][len:4 BE][dump] * N as one blob; offline we find
+    the word that tracks the seed (= CalcKey output) to get its real address, then switch to _collect_coding_pair."""
+    tracer = getattr(cable, "tracer", None)
+    out = bytearray()
+    got = 0
+    for i in range(N_CODING_DUMPS):
+        if progress:
+            progress(i, N_CODING_DUMPS)
+        try:
+            res = _collect_coding_dump(cable, tracer, progress)
+        except Exception as e:                             # noqa: BLE001 - one bad sample must not kill the run
+            if tracer:
+                tracer.string(f"sample {i + 1}/{N_CODING_DUMPS}: error {e!r} - continuing", TraceLevel.ERROR)
+            res = None
+        if res is None:
+            continue
+        seed, dump = res
+        out += seed.to_bytes(4, "big") + len(dump).to_bytes(4, "big") + dump
+        got += 1
+        if tracer:
+            tracer.string(f"=== SAMPLE {got}: seed {seed:#010x}, {len(dump)} B SRAM captured ===", TraceLevel.INFO)
+    if progress:
+        progress(N_CODING_DUMPS, N_CODING_DUMPS)
+    if tracer:
+        tracer.string(f"--- captured {got}/{N_CODING_DUMPS} (seed, SRAM-dump) samples; save the file + send it ---",
+                      TraceLevel.INFO)
+    return bytes(out)
+
+
+def read_proper(cable, progress=None) -> bytes:
     """
     Process:
     - Read memory in NORMAL comms (no session) to check if K-line is already live (kline_rx_enabled)
@@ -693,7 +952,7 @@ def write(cable, image: bytes, progress=None) -> None:
 # The KWP identifiers read on the diag channel - service 0x1A (ReadECUIdentification),
 # NO SecurityAccess - each with its parser (diagnostics/suzuki.py). An identifier the ECU
 # does not answer (7F) or answers with all-0xFF filler is skipped (read_did_kwp /
-# parse_ident). Every id here is HARDWARE-VERIFIED on this 8DS (result noted per line):
+# parse_ident). Every id here is HARDWARE-VERIFIED on this 8DS.P3 (result noted per line):
 #   - our own identify trace (logs/...MJD8DS..._Identify_261111_1906.log) covers
 #     0x90/0x92/0x96/0x97/0x99/0xC1;
 #   - the read-only CAN sniff (2026-11-12) covers 0x8E/0x8A/0x8D.
@@ -872,5 +1131,5 @@ DRIVER = EcuDriver(
     applications=[
         Application("Suzuki", "Swift", "1.3 JTDM (DDiS)"),
     ],
-    read=read, write=write, identify=identify,
+    read=harvest_pairs, write=write, identify=identify,   # EXPERIMENT: (seed,key) harvest @0xd2c (was read / probe_key)
 )
