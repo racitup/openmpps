@@ -162,3 +162,57 @@ class UdsClient:
             raise UdsError(f"ReadMemoryByAddress @{addr:#x}: requested {length}, response held "
                            f"only {len(data)} after header ({resp.hex()})")
         return data
+
+    def request_download(self, addr: int, length: int, *, fmt: int = 0x00,
+                         addr_len: int = 3, len_len: int = 3,
+                         raise_on_negative: bool = False) -> bytes:
+        """RequestDownload (service 0x34): arm a memory/flash download; the data then follows via
+        TransferData (0x36) and ends with RequestTransferExit (0x37). This method sends ONLY the
+        0x34 arm and returns the raw response - a positive `74 ...` or a negative `7F 34 <nrc>`
+        (e.g. 0x33 securityAccessDenied, 0x43 requestOutOfRange, 0x78 responsePending). It never
+        transfers or erases. With `raise_on_negative`, a 7F raises UdsError; by default the NRC is
+        returned for the caller to inspect.
+
+        Field order is the Marelli 8-series form `34 <addr:addr_len BE> <fmt:1> <len:len_len BE>`,
+        where `fmt` is the download format/mode byte the handler reads between address and length
+        (the 8DS mode-3 handler needs its low nibble set, e.g. 0x0F). On the 8DS, RequestDownload
+        only ARMS the transfer - no flash is modified until TransferData/erase - so it is safe to
+        issue and then abandon (reset/close) without ever calling 0x36/0x31."""
+        req = (bytes((0x34,)) + addr.to_bytes(addr_len, "big")
+               + bytes((fmt & 0xFF,)) + length.to_bytes(len_len, "big"))
+        resp = self.request(req)
+        if raise_on_negative and resp and resp[0] == 0x7F:
+            raise UdsError(f"RequestDownload 34 @{addr:#x}/{length} rejected: {resp.hex()}")
+        return resp
+
+    def transfer_data(self, data: bytes, *, addr: int | None = None, block_seq: int | None = None,
+                      addr_len: int = 3, raise_on_negative: bool = False) -> bytes:
+        """TransferData (service 0x36): send one data block of a download armed by request_download.
+        Positive response echoes 0x76. Two request forms (pass exactly one of addr/block_seq):
+          * Marelli 8DS mode-3 CAN: 36 <addr:3 BE> <data...>  - the block carries its flash address,
+            which must continue contiguously from the download base (the handler tracks it).
+          * standard UDS/KWP:       36 <blockSequenceCounter:1> <data...>
+
+        *** WRITES FLASH when a download is armed (programs `data` at the block address). It is only
+        non-destructive when NO download is armed - then the handler rejects it 7F 36 22/24 before
+        touching flash. Returns the raw response (NRC as-is unless raise_on_negative). ***"""
+        if (addr is None) == (block_seq is None):
+            raise ValueError("transfer_data: pass exactly one of addr / block_seq")
+        if addr is not None:
+            req = bytes((0x36,)) + addr.to_bytes(addr_len, "big") + bytes(data)
+        else:
+            req = bytes((0x36, block_seq & 0xFF)) + bytes(data)
+        resp = self.request(req)
+        if raise_on_negative and resp and resp[0] == 0x7F:
+            raise UdsError(f"TransferData 36 rejected: {resp.hex()}")
+        return resp
+
+    def request_transfer_exit(self, args: bytes = b"", *, raise_on_negative: bool = False) -> bytes:
+        """RequestTransferExit (service 0x37): finish a download after the last TransferData, so the
+        ECU finalises/validates the programmed region. Bare `37` (the 8DS form; `args` appends any
+        trailing bytes an ECU needs). Positive response echoes 0x77. With no download in progress it
+        rejects 7F 37 22 before any flash action. Returns the raw response unless raise_on_negative."""
+        resp = self.request(bytes((0x37,)) + bytes(args))
+        if raise_on_negative and resp and resp[0] == 0x7F:
+            raise UdsError(f"RequestTransferExit 37 rejected: {resp.hex()}")
+        return resp

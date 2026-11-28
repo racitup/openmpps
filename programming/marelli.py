@@ -186,6 +186,46 @@ def key_8ds_2byte(seed):
     return (((u4 & 0xFF) << 8) | (u3 & 0xFF)) & 0xFFFF
 
 
+# 8DS download data scramble (the 0x34/0x36 flash-download path, fmt 0x0F). The ECU DESCRAMBLES each
+# 8-byte block before programming (FUN_00004344 @0x4344, ECB, constant key DAT_00013cb0) - so plaintext
+# sent to it lands as garbage. dl_scramble_8ds() is the verified INVERSE: send dl_scramble_8ds(image)
+# and the ECU descrambles it back to `image` in flash. Verified descramble(scramble(x))==x for all x,
+# and that descramble(org.Bin)==the garbage a raw (plaintext) write produced.
+DL_KEY_8DS = bytes.fromhex("da677839f65b1594")   # firmware DAT_00013cb0 (the per-block descramble key)
+
+
+def _dl_ror(v, r):
+    r &= 7
+    return (((v >> r) | (v << (8 - r))) & 0xFF) if r else (v & 0xFF)
+
+
+def _dl_rol(v, r):
+    r &= 7
+    return (((v << r) | (v >> (8 - r))) & 0xFF) if r else (v & 0xFF)
+
+
+def dl_scramble_8ds(data, key=DL_KEY_8DS):
+    """Pre-scramble flash-download data for the 8DS so the ECU's per-8-byte-block descramble
+    (FUN_00004344) restores the original bytes in flash. Inverse of: for each key byte i, with
+    pos=key[i]&7, r=(key[i]>>3)&7: out[pos] = ROT(INV(in[pos])) + key[i], where INV is bitwise-not
+    iff key[i]&0x40 and ROT is ROR by r iff key[i]&0x80==0 else ROL by r. `data` must be 8-byte
+    aligned (the download regions 0x1C0000.. and 0x020000.. both are). Returns the scrambled bytes."""
+    if len(data) % 8:
+        raise ValueError("8DS download data must be a multiple of 8 bytes")
+    out = bytearray(len(data))
+    for base in range(0, len(data), 8):
+        blk = data[base:base + 8]
+        for i in range(8):
+            b2 = key[i]
+            pos = b2 & 7
+            r = (b2 >> 3) & 7
+            t = (blk[pos] - b2) & 0xFF                                  # undo + key byte
+            t = _dl_ror(t, 8 - r) if (b2 & 0x80) == 0 else _dl_rol(t, 8 - r)   # undo rotate
+            t = (~t) & 0xFF if (b2 & 0x40) else t                       # undo invert
+            out[base + pos] = t
+    return bytes(out)
+
+
 # =====================================================================
 # SECURITY - 603 family (GM / Opel / Suzuki 1.3 CDTI)
 # =====================================================================

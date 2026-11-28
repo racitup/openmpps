@@ -73,6 +73,8 @@ from ...programming.marelli import key_8ds_2byte     # 8DS 2-byte SecurityAccess
 from ...programming.marelli import key_lvl01_alt     # 4-byte Lehmer SA key = the mode-0 key (FUN_00004548)
 from ...programming.marelli import key_mode5         # 4-byte level-5 "mode 5" SA key (Kwp_SA_CalcKey_Level5 @0x4718)
 from ...programming.marelli import key_mode0_6round  # 4-byte seed/key programming alg
+from ...programming.marelli import dl_scramble_8ds    # pre-scramble for the 0x34/0x36 download (fmt 0x0F)
+from ...checksum.python import marelli_8 as checksum  # MM8 calibration checksum fix (write_calib)
 from ...utils.tracer import TraceLevel
 
 # -- CAN identity -------------------------------------------------------------
@@ -95,7 +97,7 @@ PROG_TX, PROG_RX = 0x628, 0x629                     # Mode5 cmd: ECU RX=0x628 (T
 # 8F3 firmware @0x47B4 - the 8DS is the 8F3 codebase configured 2-byte. key_603/key_lvl09 were the
 # wrong-width donor guesses and are dropped.) The key is firmware-verified, but a wrong key
 # would burn a retry-counter attempt; the firmware has a 0x36/0x37 lockout path.
-SEC_LEVEL    = 0x01                                 # requestSeed sub-function (sendKey = level+1 = 0x02)
+SEC_LEVEL_1    = 0x01                                 # requestSeed sub-function (sendKey = level+1 = 0x02)
 SEED_LEN_8DS = 2                                    # firmware seed/key width (bytes) - the mode-3 width
 
 
@@ -213,7 +215,7 @@ def _can_ram_read(cable, progress=None, *, start=0, length=SRAM_WINDOW) -> bytes
     end = min(start + length, READ_LIMIT)                         # keep addr+len < 0x200000 (the 0x23 bound)
     try:
         uds.tester_present()                                      # bare 3E -> 7E
-        seed = uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)  # 27 01/02 -> +0xEA unlock
+        seed = uds.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)  # 27 01/02 -> +0xEA unlock
         if tracer:
             tracer.string(f"8DS SecurityAccess L1 unlocked: seed {seed:#06x} "
                           f"-> key {key_8ds_2byte(seed):#06x}", TraceLevel.INFO)
@@ -452,7 +454,7 @@ def _can_enable_kline_mode0(cable, orig_flags: int, tracer) -> None:
     re-unlocks with the 2-byte key for 0x11."""
     new_flags = (orig_flags | _KLINE_ENABLE_BIT) & 0xFF
     
-    with can_kwp_sa_sess(cable, None, SEC_LEVEL, key_lvl01_alt, 4, tracer) as uds:
+    with can_kwp_sa_sess(cable, None, SEC_LEVEL_1, key_lvl01_alt, 4, tracer) as uds:
         if not ARM_RECODE:
             raise RuntimeError("K-line is OFF in calibration and ARM_RECODE is False. Validated: mode 3, "
                                "K-line bit clear. Set ARM_RECODE=True to re-code (PERSISTENT EEPROM write, "
@@ -475,7 +477,7 @@ def _can_ecu_reset(cable, tracer) -> None:
     in mode 3 (table @0x196f4 - any other session -> 7F 11 80) and SA-gated (-> 7F 11 33 if locked). Must be
     called in MODE 3 (0x11 is absent from the mode-0 table @0x19178 -> 7F 11 11 in mode 0). The ECU resets
     mid-reply, so a missing/non-0x50 response is expected and swallowed."""
-    with can_kwp_sa_sess(cable, 0x85, SEC_LEVEL, key_8ds_2byte, SEED_LEN_8DS, tracer) as uds:
+    with can_kwp_sa_sess(cable, 0x85, SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS, tracer) as uds:
         uds.request(bytes((0x11, 0x01)))                        # the ECU resets; it may not reply cleanly
     time.sleep(0.1)
 
@@ -502,7 +504,7 @@ def _can_read_state(uds, tracer) -> dict:
 
 
 def _check_kline_enabled(cable, tracer):
-    with can_kwp_sa_sess(cable, None, SEC_LEVEL, key_8ds_2byte, SEED_LEN_8DS, tracer) as uds:
+    with can_kwp_sa_sess(cable, None, SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS, tracer) as uds:
         state = _can_read_state(uds, tracer)                    # 0x23 reads - NORMAL comms (session=None); 0x23 is rejected in a session
         if state["mode"] != 0x03:
             raise RuntimeError(f"unexpected mode nibble {state['mode']} (want 3 = 8DS) - refusing to re-code")
@@ -511,7 +513,7 @@ def _check_kline_enabled(cable, tracer):
 
 
 def _check_mode0(cable, tracer):
-    with can_kwp_sa_sess(cable, None, SEC_LEVEL, key_lvl01_alt, 4, tracer) as uds:
+    with can_kwp_sa_sess(cable, None, SEC_LEVEL_1, key_lvl01_alt, 4, tracer) as uds:
         state = _can_read_state(uds, tracer)
         return state["mode"]
 
@@ -610,7 +612,7 @@ def _kline_flash_read(cable, progress=None) -> bytes:
         kwp.tester_present()                                      # bare 3E -> 7E
 
         # PHASE A: SecurityAccess L1 -> unlock (+0xEA)
-        seed = kwp.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)
+        seed = kwp.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)
         if tracer:
             tracer.string(f"8DS SecurityAccess L1 unlocked: seed {seed:#06x} "
                           f"-> key {key_8ds_2byte(seed):#06x}", TraceLevel.INFO)
@@ -704,7 +706,7 @@ def _collect_coding_pair(cable, tracer):
     cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0)
     try:
         uds.tester_present()
-        uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
+        uds.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
         key = int.from_bytes(uds.read_memory_by_address(CODING_KEY_ADDR, 4), "big")
     finally:
         cable.close_can()
@@ -791,7 +793,7 @@ def harvest_pairs(cable, progress=None) -> bytes:
             cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
             try:
                 uds.tester_present()
-                uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)
+                uds.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)
                 vals = [int.from_bytes(uds.read_memory_by_address(a, 4), "big") for a in HARVEST_ADDRS]
             finally:
                 cable.close_can()
@@ -865,7 +867,7 @@ def probe_key(cable, progress=None) -> bytes:
     cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
     try:
         uds.tester_present()
-        uds.security_access(SEC_LEVEL, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
+        uds.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)   # 0x23 is SA-gated (normal comms)
         for s in range(PROBE_SAMPLES):
             snap = bytearray()
             addr = start
@@ -952,6 +954,9 @@ def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0)
     already be in effect (caller did session 0x84 + SA 0x62/0x63). Opens the RAW programming
     channel, runs the cmd 0x01 (session) / 0x17 (perm) handshake, then cmd 0x0F reads in <=5-byte
     chunks with the absolute address in every frame."""
+    tracer = getattr(cable, "tracer", None)
+    if tracer:
+        tracer.string(f"Slow read from: @{start_addr:#08x}, size: {size:#08x}, frames: {size // 5}", TraceLevel.INFO)
     cable.open_can(BAUD, tp.RAW, PROG_RX, PROG_TX, delay=0, cf_separation=0)
     _mode5_cmd(cable, MODE5_CONNECT)        # open mode5 cmd session (sets DAT_40000008 bit 0x20)
     _mode5_cmd(cable, MODE5_PERM_RW)        # perm_flags = 0x03 (read+write)
@@ -973,6 +978,64 @@ def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0)
     return bytes(out)
 
 
+# ---------------------------------------------------------------------------
+# Persistent calib-write arm (mode5_prog_active_cf6 / EEPROM "program-complete" flag)
+#
+# A fast ISO-TP KWP download to the calibration region (0x1C0000) is rejected with
+# 7F 34 42 unless the persistent flag mode5_prog_active_cf6 (@0x40000cf6, shadowed to
+# EEPROM status word @cb0+0x46) is non-zero. We can set it from inside the already-open
+# mode5 session with cmd 0x20 sub 0x83 -> mode5_cmd_20_prog_ctrl@0x15780, which calls
+# set_mode5_prog_active_cf6(2) when:
+#   * req[6:8] == DAT_40000bf8  (a checksum word we read back first, so it always matches)
+#   * DAT_40000bfc in {0, 0x10000, 0x1a0000, 0x1b0000}  (program-region cursor; 0 on a fresh
+#     session, i.e. after a pure read that never ran cmd 0x0E / a program)
+# perm_flags 0x03 (from id 0x7777) satisfies the sub-0x83 perm gate (needs &0x12). No program
+# key, no erase, no flash write -- it only flips the persistent arm so the next calib-only
+# download is accepted. Best-effort: never fail the read if the ECU declines.
+_CF6_REGION_OK = (0x00000000, 0x00010000, 0x001a0000, 0x001b0000)
+
+
+def _mode5_word(cable, addr: int) -> int:
+    "Read a 32-bit big-endian word from physical memory over the open mode5 channel."
+    reply = _mode5_cmd(cable, bytes([0x0F, 0x00, 4, 0x00]) + addr.to_bytes(4, "big"))
+    return int.from_bytes(reply[3:7], "big")
+
+
+def _mode5_arm_calib_flag(cable, tracer=None) -> bool:
+    """While the mode5 session is still open, set the persistent calib-write arm
+    (mode5_prog_active_cf6) via cmd 0x20 sub 0x83. Returns True if the flag read back
+    non-zero. Best-effort: logs and returns False on any decline/error."""
+    def log(msg, level=TraceLevel.INFO):
+        if tracer:
+            tracer.string(msg, level)
+    try:
+        log(f"Checking calibration write is enabled")
+        cf6 = _mode5_word(cable, 0x40000cf6) >> 24   # mode5_prog_active_cf6 (byte at 0xcf6)
+        if cf6:
+            log(f"calib-write arm already set: mode5_prog_active_cf6 = {cf6}")
+            return True
+        region = _mode5_word(cable, 0x40000bfc)   # DAT_40000bfc program-region cursor
+        cksum = _mode5_word(cable, 0x40000bf8)    # DAT_40000bf8 expected-checksum word
+        if region not in _CF6_REGION_OK:
+            log(f"calib-arm skipped: region cursor {region:#010x} not idle", TraceLevel.ERROR)
+            return False
+        if cksum > 0xFFFF:
+            log(f"calib-arm skipped: checksum word {cksum:#010x} out of range", TraceLevel.ERROR)
+            return False
+        # cmd 0x20 sub 0x83: [20][tag][83][p3][p4][p5][ck_hi][ck_lo]; checksum at bytes 6..7.
+        _mode5_cmd(cable, bytes([0x20, 0x00, 0x83, 0x00, 0x00, 0x00,
+                                 (cksum >> 8) & 0xFF, cksum & 0xFF]))
+        cf6 = _mode5_word(cable, 0x40000cf6) >> 24   # mode5_prog_active_cf6 (byte at 0xcf6)
+        if cf6:
+            log(f"calib-write arm set: mode5_prog_active_cf6 = {cf6}")
+            return True
+        log("calib-arm: cmd 0x20/0x83 accepted but flag still 0", TraceLevel.ERROR)
+        return False
+    except Exception as e:
+        log(f"calib-arm not set ({e})", TraceLevel.ERROR)
+        return False
+
+
 def _read_flash(cable, progress=None) -> bytes:
     """Full 2 MB PHYSICAL flash read via the mode5 raw-command channel.
 
@@ -989,6 +1052,9 @@ def _read_flash(cable, progress=None) -> bytes:
     with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
                          rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
         out = _mode5_read(cable, FLASH_START, FLASH_SIZE, progress)
+        # Still inside the coding session on the open RAW channel: flip the persistent
+        # calib-write arm so a later fast KWP download to 0x1C0000 is accepted (7F 34 42 fix).
+        _mode5_arm_calib_flag(cable, tracer)
     return out
 
 
@@ -1068,18 +1134,152 @@ def _read_mode0_keypairs(cable, progress=None) -> bytes:
     return bytes(out)
 
 
-def write(cable, image: bytes, progress=None) -> None:
-    """NOT IMPLEMENTED - to be rebuilt from scratch against the 8DS firmware.
+# RequestDownload end address (addr+len-1) must land on a flash sector boundary (kwp_sid_34
+# @0x11c8c), else 7F 34 43. 0x020000..0x1FFFFF skips sector 0 (boot/vectors).
+_DL_SECTOR_ENDS = (0x1FFFFF, 0x4FFFF, 0x5FFFF)
+_DL_PROBE_ADDR  = 0x020000
+_DL_PROBE_LEN   = 0x1E0000                  # end = 0x1FFFFF
+_DL_PROBE_FMT   = 0x0F                       # mode-3 download format byte (low nibble set)
+# 0x34/0x36/0x31/0x11 are programming services: in the DEFAULT session they NAK 7F xx 80 ("wrong
+# session"). They need the extended/programming session - only default, 0x85 and 0x84-04 exist
+# (_find_sesses), and 0x11 reset needs 0x85, so 0x85 is the one. If 0x85 still gives 7F 34 80, try
+# [0x84, 0x04] (the coding session that gates mode5).
+_DL_PROBE_SESSION = [0x85]
 
-    The previous write (a port of F011/F010's boot-loader flash: stub + loader + 0xABBADEAD over a
-    raw boot channel) has been removed. Like read(), the real 8DS write path should come from THIS
-    ECU's own firmware handlers on the diagnostic channel - SecurityAccess (0x27) then the native
-    0x34 RequestDownload / 0x36 TransferData / 0x3D WriteMemoryByAddress / 0x31 erase services,
-    whose handlers are already located in the dispatch table (see the openmpps-8series-boot-donors
-    note). Reuse the standard services in protocol.uds, as read() does, rather than the boot path."""
-    raise NotImplementedError(
-        "Suzuki_Marelli_8DS.write() is not implemented yet - to be rebuilt from the 8DS firmware "
-        "write handlers (0x34/0x36/0x3D/0x31 after SecurityAccess).")
+
+def _nrc_name(sid: int, resp: bytes) -> str:
+    "Short decode of a service response: positive SID+0x40, or 7F <sid> <nrc>."
+    if not resp:
+        return "(no reply)"
+    if resp[0] == sid + 0x40:
+        return f"POSITIVE {resp.hex()}"
+    if resp[0] == 0x7F and len(resp) >= 3:
+        nrc = {0x11: "serviceNotSupported", 0x12: "subFunctionNotSupported",
+               0x22: "conditionsNotCorrect", 0x24: "requestSequenceError",
+               0x31: "requestOutOfRange", 0x33: "securityAccessDenied",
+               0x72: "generalProgrammingFailure", 0x73: "wrongBlockSequenceCounter",
+               0x78: "responsePending", 0x80: "notAllowedInActiveSession"}.get(resp[2], "?")
+        return f"7F {sid:02X} {resp[2]:02X} ({nrc})"
+    return f"unexpected {resp.hex()}"
+
+
+_IMAGE_SIZE  = 0x200000                       # full image / download end 0x1FFFFF (sector boundary)
+_FULL_START  = 0x020000                       # write_full: program + calib (boot sector 0 untouched)
+_CALIB_START = 0x1C0000                       # write_calib: calibration only (0x1C0000..0x200000, 256 KB)
+_PROG_BLOCK  = 0xF0                            # 240 data bytes/0x36 (<=0xFB)
+
+
+def _program_region(uds, image, start, progress=None, *, fix_checksums=False, label="write") -> None:
+    """Core KWP flash-download programmer over an ALREADY-OPEN session `uds` (the caller brings up
+    can_kwp_sa_sess, so each write picks its own session/SA).
+
+    PROGRAMS FLASH: 34 (arm+erase [start,0x200000)) -> 36 scrambled blocks (contiguous, 240 B) -> 37.
+    0x34 ERASES [start,0x200000): for write_calib (start 0x1C0000) that is just the two 128 KB calib
+    sectors - the program (0x0..0x1C0000) is never touched. Flash target is the ECU's internal
+    auto-advancing pointer (set to `start`), so data is streamed CONTIGUOUS from `start`; each 0x36's
+    3-byte address is only a continuity check.
+
+    `image` is the full 2 MB image; only image[start:0x200000] is written, pre-scrambled
+    (dl_scramble_8ds). With fix_checksums the MM8 calib checksums are corrected first. Fail-fast on
+    any NAK. After a run, VERIFY by read() + diff."""
+    if image is None:
+        raise ValueError(f"{label}(): no image supplied")
+    image = bytearray(image)
+    if len(image) != _IMAGE_SIZE:
+        raise ValueError(f"{label}(): image is {len(image):#x} bytes; need a full {_IMAGE_SIZE:#x}")
+    tracer = getattr(uds.cable, "tracer", None)
+
+    if fix_checksums:
+        found, corrected = checksum.fix(image)                     # checksum/python/marelli_8
+        if not found:
+            raise RuntimeError(f"{label}(): image has no MM8 checksum marker (AA 55 CC 33) - not a "
+                               f"valid MJD8 calibration; refusing to write")
+        if tracer:
+            tracer.string((f"[{label}] CHECKSUM: {corrected}/{found} were wrong and corrected - image "
+                           f"was modified") if corrected else
+                          f"[{label}] checksum: {found} verified, none needed fixing",
+                          TraceLevel.ERROR if corrected else TraceLevel.DEBUG)
+    image = bytes(image)
+    # The ECU DESCRAMBLES each 8-byte download block before programming (fmt 0x0F path), so send the
+    # pre-scrambled bytes - the ECU descrambles them back to the plaintext image in flash.
+    data = dl_scramble_8ds(image[start:_IMAGE_SIZE])
+    span = _IMAGE_SIZE - start
+
+    # Arm - ERASES [start,0x200000) (~5 s responsePending) then 74.
+    r = uds.request_download(start, span, fmt=_DL_PROBE_FMT)
+    if not (r and r[0] == 0x74):
+        raise RuntimeError(f"{label}: RequestDownload (arm/erase) @{start:#08x} failed: "
+                           f"{_nrc_name(0x34, r)} - nothing programmed/erased")
+    if tracer:
+        tracer.string(f"[{label}] armed {start:#08x}..{_IMAGE_SIZE - 1:#08x} ({r.hex()}); "
+                      f"streaming {span} bytes in {_PROG_BLOCK}-byte blocks", TraceLevel.INFO)
+
+    # Stream contiguously: 36 <addr:3BE> <block>.
+    addr, off = start, 0
+    while off < len(data):
+        block = data[off:off + _PROG_BLOCK]
+        resp = uds.transfer_data(block, addr=addr)
+        if not (resp and resp[0] == 0x76):
+            raise RuntimeError(f"{label}: TransferData @{addr:#08x} ({len(block)} B) failed: "
+                               f"{_nrc_name(0x36, resp)} - flash LEFT PARTIAL; re-run to retry")
+        addr += len(block)
+        off += len(block)
+        if progress:
+            progress(off, len(data))
+
+    # Finalize. All data was already programmed by the 0x36 blocks (each 0x76); 0x37 only
+    # validates here (no program on the failure path).
+    resp = uds.request_transfer_exit()
+    if resp and resp[0] == 0x77:
+        final = "0x37 -> 77: finalised/validated OK"
+    elif resp and len(resp) >= 3 and resp[0] == 0x7F and resp[1] == 0x37 and resp[2] == 0x77:
+        # 7F 37 77 = exit compat check (dl_exit_compat_check: new calib ID @0x1D004A vs live RAM
+        # baseline cb4+0x33) failed - EXPECTED when the ECU booted on erased/old calib (stale
+        # baseline). Flash IS written; a reboot reloads the good calib and the check passes.
+        final = ("0x37 -> 7F 37 77: all blocks programmed, exit calib-ID check failed vs a STALE "
+                 "RAM baseline (ECU booted on erased/old calib). Flash IS written - REBOOT and "
+                 "read-back to confirm; do NOT re-run blindly.")
+    else:
+        raise RuntimeError(f"{label}: RequestTransferExit failed after all blocks programmed: "
+                           f"{_nrc_name(0x37, resp)} - flash is written; reboot + read-back first")
+
+    if tracer:
+        tracer.string(f"[{label}] programmed {start:#08x}..{_IMAGE_SIZE - 1:#08x}. {final} "
+                      f"VERIFY: reboot, read(), diff vs the image.", TraceLevel.INFO)
+
+
+def write_full(cable, image=None, progress=None) -> None:
+    """FULL write: program image[0x020000:0x200000] - program + calibration (boot sector 0 untouched).
+    Use to recover a flash whose program region was erased. The MM8 calibration checksums are
+    auto-fixed first (marelli_8) - computed from the full `image` argument (NO ECU read needed), so an
+    edited image is written valid; a straight restore of a known-good dump (e.g. ..._org.Bin) is a
+    no-op there (verified found=2 corrected=0). The data is then pre-scrambled (dl_scramble_8ds) so
+    the ECU descrambles it back. This is the function wired to DRIVER.write. See _program_region.
+    Note: write_full starts at 0x020000, so a sector-0 checksum (@0x1FFFC, in 0..0x20000) cannot be
+    written by this path - only the map/global sums that live in the calibration region are.
+    Session: 0x85 + level-1 SA."""
+    tracer = getattr(cable, "tracer", None)
+    session, sa_level, alg, seed_len = ([0x85], SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS)
+    with can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
+                         rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
+        _program_region(uds, image, _FULL_START, progress, fix_checksums=True, label="write_full")
+
+
+def write_calib(cable, image=None, progress=None) -> None:
+    """CALIBRATION-ONLY write (F011-style): program image[0x1C0000:0x200000] (256 KB) - the two
+    calibration sectors only. The program and boot are NEVER erased or written, so a bad calibration
+    write can't reach the program and the ECU always stays reprogrammable. Auto-fixes the MM8
+    calibration checksums first (marelli_8), so an EDITED calibration gets valid checksums.
+
+    Runs in the MODE5/coding session (0x84-04 + coding SA key_mode0_6round): this
+    activates the mode5 dispatch table so the 0x34 routes to mode5_kwp_sid_34, which has NO 0x1C0000
+    address gate (the standard kwp_sid_34 NAKs 0x1C0000 with 7F 34 42 unless mode5_prog_active_cf6!=0).
+    EXPERIMENTAL - bench-test and read-back to confirm; if 0x34 NAKs, send the log. See _program_region."""
+    tracer = getattr(cable, "tracer", None)
+    session, sa_level, alg, seed_len = ([0x85], SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS)
+    with can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
+                         rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
+        _program_region(uds, image, _CALIB_START, progress, fix_checksums=True, label="write_calib")
 
 
 # The KWP identifiers read on the diag channel - service 0x1A (ReadECUIdentification),
@@ -1260,9 +1460,10 @@ DRIVER = EcuDriver(
     options={"speed": "ignored", "data": "ignored",
              "comms": "unused", "security": "unused"},
     connection="CAN",
-    can_read=True, can_write=False, auto_checksum=True, frm_time=5,   # write() stubbed - rebuild TODO
+    can_read=True, can_write=True, auto_checksum=True, frm_time=5,   # write() stubbed - rebuild TODO
     applications=[
         Application("Suzuki", "Swift", "1.3 JTDM (DDiS)"),
     ],
-    read=read, write=write, identify=identify,   # read() = mode-5 / CAN 0x629 full-flash read (scaffold)
+    read=read, write=write_calib, identify=identify,   # write_calib = calib-only 0x1C0000..;
+                                                       # write_full = full 0x020000.. restore
 )

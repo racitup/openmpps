@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmpps"
-version = "0.5.0"
+version = "0.6.0"
 requires-python = ">=3.12"
 authors = [
   {name = "Richard Case", email = "racitup0@gmail.com"},
@@ -14,7 +14,7 @@ description = "Open MPPS - CAN/KLine ECU Reprogramming"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["CAN", "ECU", "UDS", "Vehicle"]
+keywords = ["CAN", "KLine", "ECU", "UDS", "Vehicle", "Diagnostics", "Programming"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python :: 3",
