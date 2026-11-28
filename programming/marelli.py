@@ -288,6 +288,48 @@ def key_mode0_6round(seed):
     return k
 
 
+def _l5_permute8(x):
+    """8DS.P329 SecurityAccess LEVEL-5 byte permutation (sa_l5_permute8 @0x4654). Fixed
+    bit shuffle of one seed byte: out bit b <- in bit [5,2,4,7,1,6,0,3][b]."""
+    x &= 0xFF
+    return ((x >> 5 & 1) | ((x & 1) << 6) | ((x & 2) << 3) | (x >> 1 & 2)
+            | ((x & 8) << 4) | (x >> 2 & 4) | (x >> 1 & 0x20) | (x >> 4 & 8))
+
+
+def _l5_crc16(data):
+    """8DS.P329 SecurityAccess LEVEL-5 16-bit checksum (sa_l5_crc16 @0x469C). LFSR-style,
+    init 0xA5A5, poly 0x1929, processed LSB-first per byte: each bit, shift the register
+    right one and XOR the poly UNLESS the shifted-out register bit equals the data bit."""
+    crc = 0xA5A5
+    for byte in data:
+        d = byte
+        for _ in range(8):
+            match = (crc & 1) == (d & 1)
+            crc >>= 1
+            if not match:
+                crc ^= 0x1929
+            d >>= 1
+    return crc & 0xFFFF
+
+
+def key_mode5(seed):
+    """8DS.P329 SecurityAccess LEVEL-5 ("mode 5") key - Kwp_SA_CalcKey_Level5 @0x4718 in
+    S13_9DE0.ori (kwp_sid_27 sub-function 0x05 requestSeed / 0x06 sendKey, gated by the
+    session flag param+0xB4). The level-5 seed is timer-random (FUN_000046F0), so read it
+    from the ECU's `67 05 <seed:4>` reply and answer `27 06 <key:4>`.
+
+    key.hi16 = crc16([0xC2, ((s2*0x101)^0xFFFF)>>2 & 0xFF, s0^0xDC])
+    key.lo16 = crc16([0x92, permute8(s1),             s3^0x7A])
+    with s0..s3 = the seed's 4 bytes, big-endian (s0 = MSB). Byte order is the firmware's
+    internal order; confirm against one real 67 05/27 06 pair if a byte-swap is seen.
+    DISTINCT from the mode-0 keys (2byte / Lehmer / 6round / coding)."""
+    b = (seed & 0xFFFFFFFF).to_bytes(4, "big")
+    s0, s1, s2, s3 = b[0], b[1], b[2], b[3]
+    hi = _l5_crc16((0xC2, (((s2 << 8 | s2) ^ 0xFFFF) >> 2) & 0xFF, s0 ^ 0xDC))
+    lo = _l5_crc16((0x92, _l5_permute8(s1), s3 ^ 0x7A))
+    return (hi << 16) | (lo & 0xFFFF)
+
+
 if __name__ == "__main__":
     print("8F3 level 0x62/0x63 - VERIFIED:")
     for s, k in [(0x449467D6, 0x2F03778A), (0x78E2C6D4, 0x8FFCE3CC)]:

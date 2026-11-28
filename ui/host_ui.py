@@ -64,7 +64,9 @@ if __package__:
     from ..utils.mpps_database import MppsDatabase
     from ..cable.cable import Cable
     from ..cable.mpps_cable import MPPSCable
+    from ..cable.python.sim_8ds import Sim8DS, Sim8DSOracle
     from ..ecu.python import base as py_drivers
+    from ..ecu.server import IOTerminalServer
 else:
     # run directly as a script (no package context): put the openmpps parent on
     # sys.path and import by absolute package name instead.
@@ -75,10 +77,19 @@ else:
     from openmpps.utils.mpps_database import MppsDatabase
     from openmpps.cable.cable import Cable
     from openmpps.cable.mpps_cable import MPPSCable
+    from openmpps.cable.python.sim_8ds import Sim8DS, Sim8DSOracle
     from openmpps.ecu.python import base as py_drivers
+    from openmpps.ecu.server import IOTerminalServer
 
-# Fixed dropdown choices.
-CABLES: dict[str, type[Cable]] = {"MPPS Cable": MPPSCable}
+# Fixed dropdown choices. Two hardware-free bench ECUs (Cables that answer KWP as the 8DS):
+#   "Sim: Marelli 8DS" - faithful bench (verifies keys, serves reads) for driver/UI testing.
+#   "Sim: 8DS Oracle"  - chosen-seed harvester: with Source=IOTerminal it feeds the real
+#                        app structured seeds and logs the key it computes (harvested_pairs.txt).
+CABLES: dict[str, type[Cable]] = {
+    "MPPS Cable": MPPSCable,
+    "Sim: Marelli 8DS": Sim8DS,
+    "Sim: 8DS Oracle": Sim8DSOracle,
+}
 # The filter selectors start with a blank entry = "no filter" (the default).
 NETWORK_TYPES = ["", "CAN", "KLine"]
 PROTOCOLS = ["", "UDS"]          # only UDS is distinguishable in the database
@@ -356,6 +367,7 @@ class HostUI:
         self._ecu_count = 0              # 'ECU n' numbering for WriteLine rows
         self.last_voltage = 0.0          # most recent supply voltage (V), updated by set_voltage
         self._loaded_driver: Optional[str] = None   # path of the currently-loaded ECU driver
+        self._ioterminal: Optional[IOTerminalServer] = None  # the IOTerminal bridge, while active
         self._build()
         self._refresh_makes()
         self._start_volts_poll()         # start the periodic voltage refresh (daemon thread)
@@ -431,13 +443,17 @@ class HostUI:
         driver_grp.pack(side="top", fill="x", pady=(6, 0))
         ttk.Label(driver_grp, text="Source").grid(row=0, column=0, sticky="w", padx=(6, 2), pady=2)
         self.cb_source = ttk.Combobox(driver_grp, textvariable=self.var_source,
-                                      values=["MPPS (DLL)", "Python"], state="readonly", width=12)
+                                      values=["MPPS (DLL)", "Python", "IOTerminal"],
+                                      state="readonly", width=12)
         self.cb_source.grid(row=0, column=1, sticky="w", padx=2, pady=2)
         self.cb_source.bind("<<ComboboxSelected>>", lambda _e: self._on_source_change())
         ToolTip(self.cb_source,
                 "Where ECU drivers come from. 'MPPS (DLL)' uses the unpacked MPPS "
                 "driver DLLs and DataBase.ini. 'Python' uses the stand-alone "
-                "reverse-engineered drivers in ecu/python (no database needed).")
+                "reverse-engineered drivers in ecu/python (no database needed). "
+                "'IOTerminal' disables the ECU/Programming controls and runs a "
+                "localhost bridge (127.0.0.1:57000) that relays an external tool's "
+                "CAN traffic straight to the configured cable.")
 
         trace_grp = ttk.LabelFrame(left_col, text="Trace", padding=4)
         trace_grp.pack(side="top", fill="x", pady=(6, 0))
@@ -476,6 +492,9 @@ class HostUI:
         self.cb_ecu = add(ecu_grp, 2, 0, "ECU", self.var_ecu, [], self._on_ecu_change, width=50, span=3)
         self.btn_identify = ttk.Button(ecu_grp, text="Identify", command=self.on_identify)
         self.btn_identify.grid(row=2, column=4, columnspan=2, sticky="e", padx=6, pady=2)
+        # ECU-group selectors, greyed as a set in IOTerminal mode (btn_identify too).
+        self._ecu_group_combos = (self.cb_make, self.cb_model, self.cb_ecumake,
+                                  self.cb_network, self.cb_protocol, self.cb_ecu)
 
         ident = ttk.LabelFrame(top, text="ECU Identity", padding=4)
         ident.pack(side="left", fill="both", expand=True, padx=(10, 0))
@@ -521,8 +540,8 @@ class HostUI:
         main = ttk.Frame(self.root)
         main.pack(side="top", fill="both", expand=True, padx=6, pady=6)
 
-        nb = ttk.Notebook(main)
-        prog_tab = ttk.Frame(nb, padding=8)
+        nb = self.nb = ttk.Notebook(main)
+        prog_tab = self.prog_tab = ttk.Frame(nb, padding=8)
         nb.add(prog_tab, text="Programming")
         btns = ttk.Frame(prog_tab)
         btns.pack(side="top", anchor="w")
@@ -612,6 +631,9 @@ class HostUI:
     def _py_mode(self) -> bool:
         return self.var_source.get().startswith("Python")
 
+    def _ioterminal_mode(self) -> bool:
+        return self.var_source.get() == "IOTerminal"
+
     def _py_registry(self) -> dict:
         "Discovered {id: EcuDriver}, cached; load errors are logged once."
         if self._py_cache is None:
@@ -641,13 +663,78 @@ class HostUI:
         return self.driver_options
 
     def _on_source_change(self) -> None:
+        self._log(f"[host] driver source: {self.var_source.get()}")
+        if self._ioterminal_mode():
+            self._enter_ioterminal()
+            return
+        self._exit_ioterminal()             # no-op unless we were in IOTerminal mode
         self._py_cache = None               # force re-discovery of the Python drivers
         self.var_make.set("")
         self.var_model.set("")
         self.cb_model["values"] = []
         self._refresh_makes()
         self._reset_filters()               # clears ECU-maker/network/protocol + ECU list
-        self._log(f"[host] driver source: {self.var_source.get()}")
+
+    # ------------------------------------------------------- IOTerminal mode
+    def _enter_ioterminal(self) -> None:
+        """Grey out the ECU/Programming controls and start the localhost bridge
+        that relays an external tool's CAN traffic to the configured cable."""
+        try:
+            if self.cable is None:
+                self.set_cable(CABLES[self.var_cable.get()])
+        except Exception as e:              # noqa: BLE001 - bridge still runs for capture
+            self._err(f"[host] IOTerminal: cable not ready ({e!r}); "
+                      "bridge will log frames but can't reach the bus")
+        self._set_ioterminal_controls(disabled=True)
+        if self._ioterminal is None:
+            self._ioterminal = IOTerminalServer(
+                cable_provider=lambda: self.cable,
+                io_lock=self._io_lock,
+                log=lambda msg, level=TraceLevel.INFO: self.render_trace([msg], level))
+        try:
+            self._ioterminal.start()
+            self._set_status("IOTerminal: bridge listening on 127.0.0.1:57000")
+        except Exception as e:              # noqa: BLE001
+            self._err(f"[host] IOTerminal: could not start bridge: {e!r}")
+            self._set_status("IOTerminal: bridge failed to start")
+
+    def _exit_ioterminal(self) -> None:
+        "Stop the bridge (if running) and re-enable the ECU/Programming controls."
+        if self._ioterminal is not None:
+            try:
+                self._ioterminal.stop()
+            except Exception as e:          # noqa: BLE001
+                self._err(f"[host] IOTerminal stop: {e!r}")
+        self._set_ioterminal_controls(disabled=False)
+
+    def _set_ioterminal_controls(self, disabled: bool) -> None:
+        """Grey out (or restore) the ECU group and everything on the Programming tab
+        for IOTerminal mode. The Cable, Driver source and Trace controls stay live.
+        The tab itself is left selected (disabling the only notebook tab blanks the
+        page to white); instead every control inside it is greyed."""
+        combo_state = "disabled" if disabled else "readonly"
+        btn_state = "disabled" if disabled else "normal"
+
+        def _apply():
+            for cb in self._ecu_group_combos:
+                cb.configure(state=combo_state)
+            self.btn_identify.configure(state=btn_state)
+            self._set_tree_state(self.prog_tab, btn_state)   # Read/Write/Abort + options
+            if not disabled:
+                self.btn_abort.configure(state="disabled")   # only live during a read
+                self._apply_allowed_ops()        # restore Read/Write per last Identify
+                self._apply_option_support()
+        self.root.after(0, _apply)
+
+    @staticmethod
+    def _set_tree_state(widget, state: str) -> None:
+        "Set `state` on every descendant widget that supports it (skips the rest)."
+        for child in widget.winfo_children():
+            try:
+                child.configure(state=state)
+            except tk.TclError:
+                pass
+            HostUI._set_tree_state(child, state)
 
     # ------------------------------------------------------- filtering
     def _refresh_makes(self) -> None:
@@ -1392,6 +1479,11 @@ class HostUI:
         """Window close: stop the voltage poll and the op timer, release the cable,
         then destroy the window (mainloop returns)."""
         self._closing = True
+        if self._ioterminal is not None:
+            try:
+                self._ioterminal.stop()
+            except Exception:            # noqa: BLE001 - shutting down anyway
+                pass
         if self._timer_job is not None:
             self.root.after_cancel(self._timer_job)
             self._timer_job = None

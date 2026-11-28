@@ -1,33 +1,16 @@
 """
-Suzuki_Marelli_8DS - Marelli 8DS.P3 ECU (Suzuki Swift).
+Suzuki_Marelli_8DS - Marelli 8DS.P3 ECU (Suzuki Swift 1.3 DDiS).
 
-Findings (originally assumptions; now settled against the 8DS.P329 firmware S13_9DE0.ori):
- - The CAN Network IDs and identify DIDs match the Suzuki Marelli 6-series (0x7E0/0x7E8, KWP) - CONFIRMED.
- - The security key is NOT the 6-series (O006/key_603) algorithm. It is the 8DS firmware's OWN
-   2-byte SecurityAccess transform (= the 8F3 firmware's key @0x47B4), reimplemented as
-   programming.marelli.key_8ds_2byte and VERIFIED (seed 0x5142 -> key 0x7492). So the 8DS is the
-   8F3 codebase configured for a 2-byte seed, not a 6-series ECU.
- - read() runs over K-LINE, not CAN. The 8DS firmware gates its flash read on +0x154==1, which is
-   set ONLY by the classic-KWP (K-line) receive parser (FUN_00017f74); over CAN it is forced to the
-   "mode 3" value 0xF1 and no flash read exists (anti-cloning). So read() opens a K-line channel and
-   fast-inits StartCommunication, then unlocks 0x27, then PROBES which read method this ECU exposes:
-     H1 (native): the 8DS's own session-0x84 upload-read (10 84 04 -> 35 23 -> 36 23) returns flash.
-     H2 (boot):   like F010.dll's DoReadFlash, flash only reads after a RAM loader is uploaded -
-                  27 -> 10 93 -> 34/36 STUB (0x224B) -> 10 93 -> 36 11 + XOR'd LOADER (0xCD8B, 25 05
-                  blocks, 0xABBADEAD auth) -> THEN 0x23 in 0x60 blocks -> 3D flag -> 11 reset. The
-                  F010 blobs are already extracted (programming/powerpc_8d.py) for this fallback.
-   PHASE A2 tests H1 on the bench; if its probe returns FF/00, H2 is the build-out (not yet wired).
-   write() is stubbed, to be rebuilt from the 8DS firmware handlers (native 0x34/0x36/0x3D).
+Supported sessions:
+The only supported sessions are default and 0x85 from startup
 
 Capture evidence (read-only CAN sniff, 2026-11-12)
 --------------------------------------------------
 A passive full-bus CAN sniff (CANable/Candlelight, 500 kbaud) of a generic diagnostic +
-service scan tool talking to THIS 8DS on the car. That tool cannot program, so this is the
-ground truth for the DIAGNOSTIC path only - there is NO boot/flash here. Source: the CAN
-sniff log under HUD ECU Hacker's LogFiles. What it confirms:
+service scan tool talking to THIS 8DS on the car.
 
  * Diag channel = 0x7E0 (tester) / 0x7E8 (ECU), 11-bit ISO-TP, 500 kbaud. Matches
-   DIAG_TX/DIAG_RX. The only non-broadcast IDs on the bus - no boot channel ever appears.
+   DIAG_TX/DIAG_RX. The only non-broadcast IDs on the bus - no boot channel observed.
  * Protocol = KWP2000 over CAN (confirms kwp=True). TesterPresent is the bare byte 0x3E
    -> 0x7E (no sub-function). Services used: 1A (ReadEcuIdent), 18 (readDTCByStatus),
    12 (readFreezeFrame), 21 (readDataByLocalId), 30 (ioControlByLocalId).
@@ -37,7 +20,7 @@ sniff log under HUD ECU Hacker's LogFiles. What it confirms:
  * NO SecurityAccess (0x27) in the capture - even the DPF actuator control ran without it.
    (The 27 seed/key is now recovered from the firmware instead; see read().)
  * NO boot/programming traffic at all. This capture gives ZERO reference for boot entry - but
-   read() no longer needs it (service 0x23 reads flash directly after 27). write() is stubbed
+   read() is possible without it (service 0x23 reads RAM directly after 27). write() is stubbed
    (NotImplementedError), pending a from-scratch rebuild on the firmware 0x34/0x36/0x3D handlers.
 
  * Identify record IDs this ECU actually answers (service 0x1A), with real payloads:
@@ -72,9 +55,7 @@ sniff log under HUD ECU Hacker's LogFiles. What it confirms:
 
  * Also seen but not yet prototyped: 0x12 freeze-frame enumerated 00..0C (each tagged with
    its DTC).
-   
-TODO:
- - EEPROM read/write
+
 """
 from __future__ import annotations
 from contextlib import contextmanager
@@ -90,6 +71,8 @@ from ...protocol.kwp import KwpClient               # KWP2000-over-K-line client
 from ...diagnostics import did, dtc, suzuki
 from ...programming.marelli import key_8ds_2byte     # 8DS 2-byte SecurityAccess key (firmware @0x4788)
 from ...programming.marelli import key_lvl01_alt     # 4-byte Lehmer SA key = the mode-0 key (FUN_00004548)
+from ...programming.marelli import key_mode5         # 4-byte level-5 "mode 5" SA key (Kwp_SA_CalcKey_Level5 @0x4718)
+from ...programming.marelli import key_mode0_6round  # 4-byte seed/key programming alg
 from ...utils.tracer import TraceLevel
 
 # -- CAN identity -------------------------------------------------------------
@@ -97,6 +80,8 @@ BAUD = 500_000
 # 11-bit standard OBD addressing (matches the Suzuki/Opel 6-series; contrast F011's 29-bit ids).
 DIAG_TX, DIAG_RX = 0x7E0, 0x7E8                     # tester / ECU, 11-bit ISO-TP
 BOOT_TX, BOOT_RX = 0x1ee10c1b, 0x1ee10c1a           # Mode0 / boot mode 29-bit IDs
+PROG_TX, PROG_RX = 0x628, 0x629                     # Mode5 cmd: ECU RX=0x628 (TX), ECU TX=0x629 (RX)
+                                                    # per FUN_00013d1c nibble 3 (bbc=RX 0x628, bcc=TX 0x629)
 
 # -- SecurityAccess L1 config (service 0x27) ----------------------------------
 # HARDWARE-OBSERVED on the 8DS (2026-11-15):
@@ -128,7 +113,11 @@ SEED_LEN_8DS = 2                                    # firmware seed/key width (b
 # (e.g. the context @0x40000c40 -> effective 0xc40, kline_rx_enabled @0x40000cf8 -> effective 0xcf8, IF
 # the MMU aliases SRAM there - verify in the saved image). The service lives in protocol.uds
 # (UdsClient.read_memory_by_address); this driver supplies the range + block size.
+FLASH_START  = 0x0
 FLASH_SIZE   = 0x200000                             # 2 MB target image
+EEPROM_START = 0x0                                  # TODO
+EEPROM_SIZE  = 0x2000                               # 64kbit (8192 x 8bit) ST 95640WT SPI EEPROM
+                                                    # 32byte page write
 READ_LIMIT   = 0x1FFFFF                             # 0x23 flash bound: addr+len < 0x200000
 READ_CHUNK   = 0xD0                                 # bytes per 0x23 request (see note)
 TP_KEEPALIVE = 2.0                                  # seconds between TesterPresent during the dump
@@ -488,6 +477,7 @@ def _can_ecu_reset(cable, tracer) -> None:
     mid-reply, so a missing/non-0x50 response is expected and swallowed."""
     with can_kwp_sa_sess(cable, 0x85, SEC_LEVEL, key_8ds_2byte, SEED_LEN_8DS, tracer) as uds:
         uds.request(bytes((0x11, 0x01)))                        # the ECU resets; it may not reply cleanly
+    time.sleep(0.1)
 
 
 def _can_read_state(uds, tracer) -> dict:
@@ -527,16 +517,21 @@ def _check_mode0(cable, tracer):
 
 
 @contextmanager
-def can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer):
+def can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
+                    rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=None):
     """
-    Context manager for a UDS secure session
+    Context manager for a UDS secure session. Defaults to the diagnostic channel
+    (DIAG_RX/DIAG_TX); pass rx_id/tx_id for another channel - e.g. the 0x629 mode-5
+    full-read channel. fc_stmin=0 forces no flow-control gap (fast bulk reads).
     """
-    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0)
+    cable.open_can(BAUD, tp.ISOTP, rx_id, tx_id, delay=0, cf_separation=0, fc_stmin=fc_stmin)
     try:
         uds = UdsClient(cable, kwp=True)
         uds.tester_present()                                         # bare 3E -> 7E
         if session is not None:
-            resp = uds.request(bytes((0x10, session)))                   # enter session 0x85 (gates 11 in mode 3)
+            frame = bytearray([0x10])
+            frame.extend(session)
+            resp = uds.request(frame)                   # enter session 0x85 (gates 11 in mode 3)
             if tracer and (not resp or resp[0] != 0x50):
                 tracer.string(f"10 85 (enter session 0x85) -> {resp.hex() if resp else '(none)'} - 11 reset needs "
                         f"session 0x85 in mode 3", TraceLevel.DECODED)
@@ -544,6 +539,21 @@ def can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer):
         yield uds
     finally:
         cable.close_can()
+
+
+@contextmanager
+def can_open_raw(cable, rx_id, tx_id):
+    """
+    Assumes the channel is already open and in a session but allows
+    changing the CAN IDs.
+    Doesn't close can
+    """
+    cable.open_can(BAUD, tp.ISOTP, rx_id, tx_id, delay=0, cf_separation=0, fc_stmin=0)
+    try:
+        uds = UdsClient(cable, kwp=True)
+        yield uds
+    finally:
+        pass
 
 
 def _enable_kline(cable, flags, tracer, progress) -> None:
@@ -879,8 +889,154 @@ def probe_key(cable, progress=None) -> bytes:
     return bytes(out)
 
 
+# -- Full-flash read via the IOTerminal "mode 5" / CAN 0x629 channel ----------------------------
+# The normal 0x23/0x7E0 diag path is walled to the SRAM alias (anti-cloning; see read()/kwp_sid_23).
+# IOTerminal reads the FULL 2 MB physical flash over a SEPARATE CAN channel. Reconstructed from the
+# 8DS firmware (S13_9DE0.ori) and the tool (iot_OPFIMMECUv47):
+#   * CAN channel descriptor @0x411d8: id 0x629, mask 0x7FF (11-bit), transfer len 0x800, buf 0x40008bf0.
+#   * SecurityAccess LEVEL 5 ("mode 5"): 27 05 -> 67 05 <seed:4>; key = key_mode5(seed); 27 06 <key:4>
+#     -> 67 06. Seed is timer-random (FUN_000046F0) so it is read from the 67 05 reply. key_mode5 is
+#     firmware-exact (Kwp_SA_CalcKey_Level5 @0x4718).
+#   * read request = [service][addr:4 BE][len:2 BE] -> response data, 0x800-byte blocks, 0..0x200000.
+# NOT bench-verified yet - these need one live 0x629 capture to pin down (marked *** TODO ***):
+READ_REQ_ID  = 0x629        # tester -> ECU (firmware RX channel descriptor @0x411d8: the transport SM
+                            #   0x4379c processes requests here). Mode 5 must be active (cal_mode5_enable).
+READ_RSP_ID  = 0x628        # ECU -> tester: the PAIRED channel @0x411c4 (id 0x628, mask 0x7FF). Confirmed
+                            #   pair 0x628/0x629 in the fw; if no reply, swap REQ/RSP (direction unverified).
+# *** The 0x629 read is NOT a single KWP service - it's the mode5_mem_cmd_processor @0x14a5c byte-protocol
+#     (a command byte + args), RAW PHYSICAL memory access (mode5_addr_resolve_raw: bank 0 -> ptr = addr):
+#       cmd 0x02 = SET ADDRESS: [02][tag][00][bank=0][addr:4 BE]  -> DAT_4000000c = addr
+#       cmd 0x04 = READ:        [04][tag][len]                    -> returns len bytes from addr, AUTO-INCREMENTS
+#       cmd 0x03 = WRITE, 0x10/0x18/0x22 = program/transfer, 0x14 = erase, 0x06 = block erase/program.
+#     NO address wall - it reads *(addr) directly, so FLASH (0x0..0x200000), SRAM (0x40000000+) and any
+#     memory-mapped region are all readable. Gated by permission bits DAT_40000b85 (bit0=addr, bit1=read),
+#     granted by the mode-5 / level-5 SecurityAccess. Exact CAN framing of these on 0x629 still to confirm.
+# --- mode5_mem_cmd_processor @0x14a5c byte-command protocol (RAW 8-byte CAN frames) --------------
+# This is the SAME byte-command protocol as the Marelli boot loader (protocol/marelli.py MarelliBoot),
+# but reached in the RUNNING application once the coding unlock (session 0x84 + SA 0x62/0x63) has set
+# g_coding_unlock_state to 3/4 - that opens the FUN_000140c8 gate so the mode5 receive loop processes
+# frames at all. The commands are RAW 8-byte frames on the programming IDs (PROG_TX->ECU, PROG_RX<-ECU),
+# NOT ISO-TP. The processor SILENTLY DROPS every command until the in-band session-open (cmd 0x01) sets
+# DAT_40000008 bit 0x20 - that was why a bare set-address got no reply.
+#
+# Sequence (firmware-exact, see mode5_mem_cmd_processor):
+#   cmd 0x01  [01 00 <id:2BE> ..]   open mode5 cmd session (id 0x0000 = wildcard; bumps state 3->4)
+#   cmd 0x17  [17 00 <id:2BE> ..]   grant permissions: perm_flags = cal[0x1ff14] allow&~deny.
+#                                   id 0x7777 (and 0x50C2) -> perm_flags 0x03 = READ(bit1)|WRITE(bit0).
+#   cmd 0x0F  [0F 00 <len> <bank> <addr:4BE>]  atomic SET-ADDR + READ: returns <len> bytes from
+#                                   mode5_addr_resolve_raw(bank, addr). bank 0 = raw physical pointer
+#                                   (NO address wall) -> Flash 0..0x200000, SRAM 0x40000000+, etc.
+# Response is a fixed 8-byte frame [FF][status][tag][d0..d4]: status 0x00 = OK, so <= 5 data bytes/read.
+# (cmd 0x02 set-addr + cmd 0x04 read auto-increment also work, but 0x0F is atomic -> robust against a
+#  dropped raw frame desyncing the stream, at the cost of re-sending the address each 5-byte read.)
+MODE5_CONNECT  = bytes([0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0])   # id 0x0000 wildcard
+MODE5_PERM_RW  = bytes([0x17, 0x00, 0x77, 0x77, 0, 0, 0, 0])   # id 0x7777 -> perm_flags 0x03
+MODE5_RESP_OK  = 0xFF           # resp[0]
+MODE5_MAX_DATA = 5              # data bytes per response frame ([FF][status][tag] + 5)
+
+
+def _mode5_cmd(cable, frame: bytes, tracer=None):
+    "Send one raw 8-byte mode5 frame, return the 8-byte reply (raises on no reply / NAK)."
+    if not cable.write(bytes(frame).ljust(8, b"\x00")):
+        raise RuntimeError(f"mode5 raw send not acked ({bytes(frame)[:2].hex()})")
+    reply = cable.read()
+    if not reply:
+        raise RuntimeError(f"mode5 {bytes(frame)[:2].hex()}: no reply")
+    if reply[0] != MODE5_RESP_OK or reply[1] != 0x00:
+        raise RuntimeError(f"mode5 {bytes(frame)[:2].hex()} NAK: {bytes(reply).hex()}")
+    return bytes(reply)
+
+
+def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0) -> bytes:
+    """Stream a physical-memory read over the mode5 raw-command channel. The coding unlock must
+    already be in effect (caller did session 0x84 + SA 0x62/0x63). Opens the RAW programming
+    channel, runs the cmd 0x01 (session) / 0x17 (perm) handshake, then cmd 0x0F reads in <=5-byte
+    chunks with the absolute address in every frame."""
+    cable.open_can(BAUD, tp.RAW, PROG_RX, PROG_TX, delay=0, cf_separation=0)
+    _mode5_cmd(cable, MODE5_CONNECT)        # open mode5 cmd session (sets DAT_40000008 bit 0x20)
+    _mode5_cmd(cable, MODE5_PERM_RW)        # perm_flags = 0x03 (read+write)
+
+    out = bytearray()
+    addr = start_addr
+    end = start_addr + size
+    while addr < end:
+        n = min(MODE5_MAX_DATA, end - addr)
+        frame = bytes([0x0F, 0x00, n, bank & 0xFF]) + addr.to_bytes(4, "big")
+        reply = _mode5_cmd(cable, frame)
+        data = reply[3:3 + n]
+        if len(data) < n:
+            raise RuntimeError(f"mode5 read @{addr:#08x}: wanted {n}, got {len(data)} ({reply.hex()})")
+        out += data
+        addr += n
+        if progress:
+            progress(addr - start_addr, size)
+    return bytes(out)
+
+
+def _read_flash(cable, progress=None) -> bytes:
+    """Full 2 MB PHYSICAL flash read via the mode5 raw-command channel.
+
+    Two stages on ONE continuous channel session:
+      1. Coding unlock on the DIAGNOSTIC channel (ISO-TP 0x7E0/0x7E8): session 0x84 (10 84 04) then
+         coding SecurityAccess 0x62/0x63 with key_mode0_6round. This sets g_coding_unlock_state=3,
+         which opens the FUN_000140c8 gate so the ECU's mode5 receive loop processes frames at all.
+      2. _mode5_read switches the cable to the RAW programming channel (PROG_RX/PROG_TX) and runs the
+         in-band mode5 handshake (cmd 0x01 session-open -> state 4, cmd 0x17 perm) then streams cmd 0x0F
+         physical reads. bank 0 = raw pointer, so this is the real unwalled 2 MB flash.
+    The unlock -> mode5 switch happens inside the `with` (before it closes CAN) so coding mode never
+    lapses; cmd 0x01 bumps the state to 4 (programming-active) which keeps the gate open for the read."""
+    tracer = getattr(cable, "tracer", None)
+    with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
+                         rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
+        out = _mode5_read(cable, FLASH_START, FLASH_SIZE, progress)
+    return out
+
+
+def _read_eeprom(cable, progress=None) -> bytes:
+    """EEPROM read - NOT yet working: the 95640 is an EXTERNAL SPI device, not in the MPC5565 memory
+    map, so the mode5 bank-0 raw-pointer read does not reach it. It needs either a non-zero mode5
+    addr-resolve bank that maps to the SPI image or a dedicated EEPROM command (TODO: trace
+    mode5_addr_resolve_raw @0x140b8 for a bank that returns the SPI shadow)."""
+    raise NotImplementedError("8DS EEPROM is external SPI (95640); mode5 bank-0 read can't reach it "
+                              "- need the SPI bank/command (see mode5_addr_resolve_raw).")
+
+
+def _find_sesses(cable):
+    "Only default and 0x85 supported, also 0x84 04"
+    tracer = getattr(cable, "tracer", None)
+    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
+    uds = UdsClient(cable, kwp=True)
+    uds.tester_present()
+    for sess in range(1, 0xFF):
+        resp = uds.request(bytes((0x10, sess)))
+        if resp and len(resp) == 2:
+            tracer.string(f"Found supported session: {sess:#010x}", TraceLevel.INFO)
+        time.sleep(0.1)
+
+
+def _find_sec_levels(cable):
+    "Security level 0x1 is supported in both default and 0x85 sessions"
+    tracer = getattr(cable, "tracer", None)
+    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX, delay=0, cf_separation=0, fc_stmin=0)
+    uds = UdsClient(cable, kwp=True)
+    uds.tester_present()
+    for sess in (None, 0x85):
+        if sess is not None:
+            resp = uds.request(bytes((0x10, sess)))
+        for sec in range(1, 0xFF, 2):
+            try:
+                resp = uds.security_access(sec, key_8ds_2byte, seed_len=2)
+                tracer.string(f"{resp:#010x} SEC Level", TraceLevel.INFO)
+            except Exception as e:
+                pass
+            time.sleep(0.1)
+
 def read(cable, progress=None) -> bytes:
-    """*** CalcKey-OUTPUT LOCATOR (temporary read(); the real flash read is read_proper) ***
+    return _read_flash(cable, progress)
+
+
+def _read_mode0_keypairs(cable, progress=None) -> bytes:
+    """*** CalcKey-OUTPUT LOCATOR (was read(); the real flash read is read_proper) ***
     The donor's CalcKey-output address (0xC38) reads zero on this P3xx build, so the variable moved. This
     captures N_CODING_DUMPS (seed, full-80 KB-SRAM) samples - trigger the handshake (ECU computes CalcKey(seed)
     somewhere in SRAM), then dump SRAM. Returns [seed:4 BE][len:4 BE][dump] * N as one blob; offline we find
@@ -910,29 +1066,6 @@ def read(cable, progress=None) -> bytes:
         tracer.string(f"--- captured {got}/{N_CODING_DUMPS} (seed, SRAM-dump) samples; save the file + send it ---",
                       TraceLevel.INFO)
     return bytes(out)
-
-
-def read_proper(cable, progress=None) -> bytes:
-    """
-    Process:
-    - Read memory in NORMAL comms (no session) to check if K-line is already live (kline_rx_enabled)
-    - if not, re-code: enter mode 0 and enable K-line (2E 3F00 restores mode 3 + sets the bit), reset to apply
-    - Read memory again (normal comms) to verify
-    - read flash over K-line
-    NB the 0x23 reads MUST stay in normal comms (the ECU rejects 0x23 in a started session, 7F 23 80); only
-    the 0x11 resets run in session 0x85 (entered per-reset by _can_ecu_reset).
-    """
-    tracer = getattr(cable, "tracer", None)
-    # --- pre-check read (normal comms): is K-line already live?
-    enabled, flags = _check_kline_enabled(cable, tracer)
-    if not enabled:
-        _enable_kline(cable, flags, tracer, progress)
-    # --- verify (normal comms) after the re-code
-    enabled, flags = _check_kline_enabled(cable, tracer)
-    if enabled:
-        return _kline_flash_read(cable, progress)      # physical flash over K-line
-    if tracer:
-        tracer.string(f"Enable KLine failed", TraceLevel.ERROR)
 
 
 def write(cable, image: bytes, progress=None) -> None:
@@ -1131,5 +1264,5 @@ DRIVER = EcuDriver(
     applications=[
         Application("Suzuki", "Swift", "1.3 JTDM (DDiS)"),
     ],
-    read=harvest_pairs, write=write, identify=identify,   # EXPERIMENT: (seed,key) harvest @0xd2c (was read / probe_key)
+    read=read, write=write, identify=identify,   # read() = mode-5 / CAN 0x629 full-flash read (scaffold)
 )
