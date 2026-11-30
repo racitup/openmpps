@@ -26,23 +26,28 @@ Use at your own risk.
 
 ### TODO
 
-- Implement sniffer & decoder
+- Support other cables, specifically CANable Candlelight via SocketCAN
+- Implement network sniffer & decoder
 - Port all ECU routines to python
-- Automatically Scan and Characterise new ECUs
-- Extract the Cable bootloader code
+- Automatically Scan and Characterise networks and ECUs
+- Extract the MPPS Cable bootloader code
 - Decodes using OpenDBC data format definitions
 - Create and save new DBCs to OpenDBC
+- Better support for reading DIDs and DTCs
 - I/O Control
-- Data Graphing
+- Live Data Graphing
 
 ## Requirements
 
 - An MPPS license and cable (V18-style cable recommended)
-- Windows
+- Windows (tested on Windows 10)
 - [python 32-bit >=3.10](https://www.python.org/downloads/)
 - upx: `winget install -e --id UPX.UPX`
 - [git](https://git-scm.com/install/windows)
 - [zig](https://ziglang.org) (only for compiling a new cable dll)
+
+This software is currently tied to Windows 32bit due to the dll required for the MPPS cable.
+
 
 ## Installation
 
@@ -59,7 +64,7 @@ Use at your own risk.
 | Driver Name | Identify | Read | Write |
 |---|---|---|---|
 | F011 | :white_check_mark: Yes | :white_check_mark: Yes | :white_check_mark: Yes |
-| Suzuki_Marelli_8DS | :white_check_mark: Yes | :x: No | :x: No |
+| Suzuki_Marelli_8DS | :white_check_mark: Yes | :white_check_mark: Yes | :white_check_mark: Yes |
 
 ### MPPS V18 DLLs
 

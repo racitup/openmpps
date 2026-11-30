@@ -7,10 +7,10 @@ name = "openmpps"
 version = "0.6.0"
 requires-python = ">=3.12"
 authors = [
-  {name = "Richard Case", email = "racitup0@gmail.com"},
+  {name = "racitup", email = "racitup0@gmail.com"},
 ]
 
-description = "Open MPPS - CAN/KLine ECU Reprogramming"
+description = "OpenMPPS - CAN/KLine ECU Utility"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -18,7 +18,7 @@ keywords = ["CAN", "KLine", "ECU", "UDS", "Vehicle", "Diagnostics", "Programming
 classifiers = [
   "Development Status :: 4 - Beta",
   "Programming Language :: Python :: 3",
-  "Operating System :: Microsoft :: Windows",
+  "Environment :: Win32 (MS Windows)",    # Uses 32bit Windows PE dlls that will not run under 64bit python or other OSes
 ]
 
 dependencies = [
@@ -27,27 +27,22 @@ dependencies = [
 ]
 
 [tool.setuptools]
-packages = ["openmpps", "openmpps.cable", "openmpps.ecu", "openmpps.ecu.python",
-            "openmpps.protocol", "openmpps.diagnostics", "openmpps.programming",
-            "openmpps.utils"]
+packages = ["openmpps", "openmpps.cable", "openmpps.checksum", "openmpps.diagnostics",
+			"openmpps.ecu", "openmpps.programming", "openmpps.protocol",
+            "openmpps.ui", "openmpps.utils"]
 
 [tool.setuptools.package-dir]
 openmpps = "."
 
 [tool.setuptools.package-data]
 "openmpps.cable" = ["dll/*.dll"]
+"openmpps.checksum" = ["dll/*.dll"]
 "openmpps.ecu" = ["dll/*.dll"]
 
-#[project.urls]
-#Documentation = "https://github.com/me/OpenMPPS.git"
-#Repository = "https://github.com/me/OpenMPPS.git"
-#"Bug Tracker" = "https://github.com/me/OpenMPPS/issues"
-#
-#[project.scripts]
-#
-#
-#[project.gui-scripts]
-#
-#
-#[project.entry-points]
-#
+[project.urls]
+"Documentation" = "https://github.com/racitup/openmpps.git"
+"Repository" = "https://github.com/racitup/openmpps.git"
+"Bug Tracker" = "https://github.com/racitup/openmpps/issues"
+
+[project.gui-scripts]
+openmpps = "openmpps.ui.host_ui:main"
