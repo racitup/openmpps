@@ -59,6 +59,8 @@ This software is currently tied to Windows 32bit due to the dll required for the
 
 ## Usage
 
+Run `OpenMPPS.bat`
+
 Some UI tips:
 
 - Select a cable (the Sim cables are an incomplete abandoned attempt)
