@@ -20,7 +20,9 @@
 /cable/firmware/*.bin
 
 # Trace / Identity logs from Clear & Log (ECU identity, odometer, VIN-type data).
-/ecu/logs/
+/ecu/logs/*.log
+/ecu/logs/*.txt
+/ecu/logs/*.htm
 
 # Cable shim build outputs (rebuilt by cable/shim/build_*.py).
 /cable/shim/*.dll
