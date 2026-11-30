@@ -1,3 +1,5 @@
+[![](https://img.shields.io/static/v1?label=Sponsor&message=%E2%9D%A4&logo=GitHub&color=%23fe8e86)](https://github.com/sponsors/racitup)
+
 # OpenMPPS - The python Vehicle ECU Programming Framework
 
 A framework that lets you use and build upon your existing MPPS tool.
