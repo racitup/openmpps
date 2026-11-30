@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openmpps"
-version = "0.6.0"
+dynamic = ["version"]
 requires-python = ">=3.12"
 authors = [
   {name = "racitup", email = "racitup0@gmail.com"},
@@ -30,6 +30,9 @@ dependencies = [
 packages = ["openmpps", "openmpps.cable", "openmpps.checksum", "openmpps.diagnostics",
 			"openmpps.ecu", "openmpps.programming", "openmpps.protocol",
             "openmpps.ui", "openmpps.utils"]
+
+[tool.setuptools.dynamic]
+version = {attr = "openmpps.__version__"}
 
 [tool.setuptools.package-dir]
 openmpps = "."
