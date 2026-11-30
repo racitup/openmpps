@@ -57,6 +57,17 @@ This software is currently tied to Windows 32bit due to the dll required for the
 4. `Install.bat` - moves the clone to Program Files and installs a desktop shortcut
 5. `Setup.bat` - to unpack existing MPPS installation DLLs into openmpps
 
+## Usage
+
+Some UI tips:
+
+- Select a cable (the Sim cables are an incomplete abandoned attempt)
+- Select a source (IOTerminal also abandoned)
+- Select a Trace Level (some reads are done in single frames, not ISOTP, selecting Info here will speed things up. Can be changed mid-transfer)
+- Select a Make, Model and ECU
+- Try Identify and see if the info makes sense
+- Try Read
+
 ## ECU Support
 
 ### OpenMPPS Python

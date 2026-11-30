@@ -1,35 +1,25 @@
-# Project Context: Automotive ECU Firmware Analysis
+# Project Context: Automotive ECU Communication Framework
 
 ## Authorization & Scope
-- **Purpose:** Authorized static reverse engineering and interoperability research on vehicle ECU firmware owned by the user.
-- **Goal:** Document memory layouts, data structures, lookup routines, and engine calibration maps (tables, axes, and scaling factors) to build diagnostic and tuning definitions.
-- **Boundaries:** Focus strictly on static data-flow analysis, table structure identification, and documentation.
-
-## Workspace & Ghidra Workflow
-- `./firmware/` — Raw binary images (do not read directly with text tools).
-- `./exports/` — Decompiled C functions, symbol tables, and cross-references exported from Ghidra.
-- `./notes/MAPS.md` — Verified memory addresses, table dimensions, axis descriptors, and conversion formulas.
-
-**Grouping** (settled with the user, backed by binary scans):
-- `protocol/marelli.py` — the Marelli 6/8-series CAN boot WIRE PROTOCOL (class
-  MarelliBoot: probe/connect/unlock/upload_stub/upload_loaders/read_memory/write_flag).
-  F011.read() calls these as explicit steps (and diag.uds.* for 10 62 / 27 62).
-- `programming/marelli.py` — the SecurityAccess seed/key CRYPTO (boot_calc_key,
-  key_lvl62, ...). `boot_calc_key` and `key_lvl62` VERIFIED against real hardware.
-- `programming/powerpc.py` — the MPC5565 (e200 VLE) loader BLOBS (per-ECU-variant;
-  F011 set is byte-identical to F021, stub+loader1 shared with F022).
-- Two axes: ECU-maker (Marelli → engine+keys) vs carmaker (Fiat → diagnostics/fiat.py
-  DID layouts). The signature set (F007/9/10/11/12/18/21/22) is the Fiat-group
-  MPC5565 platform; Suzuki/GM 602/603 (O006/7) is a different Marelli platform
-  (key_603, UDS 0x36 loader).
+- **Purpose:** Authorized static reverse engineering and interoperability research on vehicle ECU firmware owned by the user
+- **Goal:** Identify, document, and implement communication protocols (CAN, LIN, FlexRay, Ethernet/DoIP) and diagnostic stacks (UDS, KWP2000, XCP/CCP) to build a host-side communication framework
+- **Boundaries:** Focus strictly on static protocol reconstruction, message framing, state-machine analysis, and interoperability implementation
 
 ## Token & Context Discipline
-- **Never read large exports whole:** Always inspect files in `./exports/` using targeted line ranges (`head`, `tail`, `sed`, or `grep`) rather than loading entire dumps into context.
-- **Summarize findings externally:** Record confirmed calibration map addresses, data types (e.g., `uint16_t`, `int8_t`), and scaling factors in `./notes/MAPS.md` immediately so conversation history can be cleared safely.
-- **Keep responses concise:** Output findings as compact tables or structured bullet points. Omit boilerplate disclaimers and lengthy prose.
-- **Batch analysis:** When inspecting table-lookup functions, trace the pointer arithmetic, row/column axis lookups, and interpolation logic in a single pass.
+- **Never read large exports whole:** Always inspect large binary dumps, disassembly listings, or logs using targeted line ranges (`head`, `tail`, `sed`, or `grep`) rather than loading entire files into context
+- **Summarize findings externally:** Record confirmed arbitration IDs, service dispatch tables, PDU layouts, timing parameters, and state transitions in python software files, Ghidra annotations, or `./claude/PROTOCOLS.md` immediately so conversation history can be cleared safely
+- **Keep responses concise:** Output findings as python software, compact tables, struct definitions, or byte-layout diagrams. Omit boilerplate disclaimers and lengthy prose
+- **Batch analysis:** When inspecting communication handlers, trace the hardware peripheral initialization, RX/TX buffer parsing, and service ID (SID) jump tables in a single pass
+
+## Technical Focus Areas
+- **Transport & Framing:** Identify controller register setups (baud rates, bit timing, message object mailboxes) and multi-frame segmentation logic (e.g., ISO-TP / ISO 15765-2 flow control and block sizes)
+- **Diagnostic Services:** Map Service ID (SID) dispatch tables, sub-function handlers, Data Identifiers (DIDs), and Negative Response Codes (NRCs)
+- **Session & Timing State Machines:** Document diagnostic session transitions, tester-present timeout handling, and P2/P2* timing constants
+- **Framework Architecture:** Translate documented firmware structures directly into clean, modular protocol definitions, packet serializers/deserializers, and state machines for the host framework
 
 ## Additional Context
+
+Much of the framework and protocols have been implemented. Use the following references if necessary to guide where additional software should reside:
 
 - `./claude/architecture.md` - project layout
 - `**/README.md` - additional module information
