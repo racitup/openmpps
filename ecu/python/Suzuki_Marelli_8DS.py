@@ -111,7 +111,7 @@ SEED_LEN_8DS = 2                                    # firmware seed/key width (b
 # effective/MMU space - mostly 0xFF (unmapped) with internal SRAM aliased into the low addresses - NOT
 # the physical flash. Physical flash read-out over CAN is walled by design (anti-cloning). The handler
 # also whitelists SRAM 0x40000000..0x40014000, but only for an internal 4-byte-address caller that the
-# 3-byte CAN request can't reach. So _can_ram_read() dumps this whole 0..0x1FFFFF effective image (what
+# 3-byte CAN request can't reach. So read_ram_default() dumps this whole 0..0x1FFFFF effective image (what
 # we captured before) for offline inspection - including the live SRAM/config aliased at low addresses
 # (e.g. the context @0x40000c40 -> effective 0xc40, kline_rx_enabled @0x40000cf8 -> effective 0xcf8, IF
 # the MMU aliases SRAM there - verify in the saved image). The service lives in protocol.uds
@@ -179,7 +179,7 @@ def _flash_probe(reader, tracer, tag) -> bool:
 # -- Live SRAM window + config/gate flag offsets (decoded by _parse_ram) --------------
 # Confirmed from a full 2MB dump: over CAN, 0x23 returns the EFFECTIVE image and the ONLY mapped region is
 # the internal SRAM (0x40000000..0x40014000) aliased into effective 0..0x14000 (80 KB; last non-FF byte at
-# 0x13FFF). Everything 0x14000..0x1FFFFF is 0xFF (unmapped, NOT physical flash). So _can_ram_read() grabs
+# 0x13FFF). Everything 0x14000..0x1FFFFF is 0xFF (unmapped, NOT physical flash). So read_ram_default() grabs
 # just this 80 KB (seconds) instead of the useless ~30-min full sweep, and _parse_ram() decodes the live
 # config. Flag offsets below are the SRAM addresses minus 0x40000000 (= their effective offset in the read).
 SRAM_PHYS_BASE = 0x40000000        # SRAM physical base; effective offset = phys_addr - this
@@ -198,48 +198,8 @@ _COMPANION_MAGIC_ADDR = 0x2007C000
 _COMPANION_MAGIC      = 0x12345678
 
 
-def _can_ram_read(cable, progress=None, *, start=0, length=SRAM_WINDOW) -> bytes:
-    """Read the live SRAM window over CAN (default 0..0x14000, 80 KB) and decode its config to the trace.
-
-    This is the ONLY mapped region 0x23 returns over CAN: internal SRAM 0x40000000..0x40014000 aliased into
-    effective 0..0x14000. Above 0x14000 is unmapped 0xFF (NOT physical flash - that is walled; see read()).
-    So we grab just the 80 KB (seconds) rather than the useless ~30-min full 2MB sweep, then _parse_ram()
-    traces the decoded live config (ECU mode, calibration K-line-enable bit, kline_rx_enabled, the flash
-    gate, ...). open_can timing is forced to ZERO + fc_stmin=0 for the fastest the ECU allows (it self-paces
-    its CFs regardless, ~5ms each). Pass start/length for another slice (e.g. start=0, length=FLASH_SIZE for
-    the full effective image - mostly FF, very slow)."""
-    uds = UdsClient(cable, kwp=True)                              # KWP2000 dialect over CAN (bare 3E, 1A)
-    tracer = getattr(cable, "tracer", None)
-    cable.open_can(BAUD, tp.ISOTP, DIAG_RX, DIAG_TX,              # fast timing (fc_stmin=0 -> no FC gap,
-                   delay=0, cf_separation=0, fc_stmin=0)          # though the 8DS self-paces regardless)
-    out = bytearray()
-    end = min(start + length, READ_LIMIT)                         # keep addr+len < 0x200000 (the 0x23 bound)
-    try:
-        uds.tester_present()                                      # bare 3E -> 7E
-        seed = uds.security_access(SEC_LEVEL_1, key_8ds_2byte, seed_len=SEED_LEN_8DS)  # 27 01/02 -> +0xEA unlock
-        if tracer:
-            tracer.string(f"8DS SecurityAccess L1 unlocked: seed {seed:#06x} "
-                          f"-> key {key_8ds_2byte(seed):#06x}", TraceLevel.INFO)
-        addr = start
-        last_tp = time.monotonic()
-        while addr < end:
-            n = min(READ_CHUNK, end - addr)
-            out += uds.read_memory_by_address(addr, n)            # 23 <addr:3> <len:1> -> 63 <data>
-            addr += n
-            if progress:
-                progress(addr - start, end - start)
-            if time.monotonic() - last_tp > TP_KEEPALIVE:
-                uds.tester_present()                              # keep the session alive
-                last_tp = time.monotonic()
-        data = bytes(out)
-        _parse_ram(data, tracer, base=start)                     # decode the live config flags to the trace
-        return data
-    finally:
-        cable.close_can()
-
-
 def _parse_ram(data: bytes, tracer=None, base: int = 0) -> dict:
-    """Decode the live 8DS config/gate flags from a RAM image (the SRAM window _can_ram_read grabs) and
+    """Decode the live 8DS config/gate flags from a RAM image and
     trace each value + a final K-line verdict. `data` starts at effective address `base` (0 for the default
     read). Only flags whose offset falls inside `data` are decoded; the companion handshake (0x2007C000) is
     a separate region absent from any CAN image, so it is reported as unreadable. Returns the values dict."""
@@ -361,8 +321,8 @@ KL_INIT_CONST   = 0x19        # kwp_init_2501 init constant = fast-init 25ms low
 #
 # *** RE-RUN / IDEMPOTENCY (answer: do NOT run blindly - VALIDATE FIRST) ***
 #   _can_enter_mode0 OVERWRITES calib+0x9D/0x9E (mode->0, flags->0x13/0x1B). Running it when the ECU is
-#   already configured UN-codes it, forcing a re-code. So the safe flow is: read the SRAM (_can_ram_read +
-#   _parse_ram), and ONLY re-code if kline_cal_enable is 0. If K-line is already enabled, SKIP both steps and
+#   already configured UN-codes it, forcing a re-code. So the safe flow is: read the SRAM
+#   and ONLY re-code if kline_cal_enable is 0. If K-line is already enabled, SKIP both steps and
 #   go straight to the K-line read. The 0x2E 3F00 write is value-idempotent but mode-0-gated and writes EEPROM
 #   (wear + risk), so gate it on "not already enabled" too. Never just chain these into read().
 ARM_RECODE      = False       # master safety gate: coding-mode entry + config write do nothing unless True
@@ -563,32 +523,6 @@ def can_open_raw(cable, rx_id, tx_id):
         pass
 
 
-def default_session_81(cable) -> None:
-    """Return the ECU to the default session 0x81 via the programming channel's commit-and-reboot
-    command (raw mode5 cmd 0x10), then wait out the reboot.
-
-    arm_calib_write leaves the ECU stuck in session 0x84 with its mode5 coding session still live
-    (g_coding_unlock_state=4), so this re-attaches to that session rather than re-entering KWP:
-    a fresh 10 84 NAKs 7F 10 80 (SID 0x10 needs 0x81). Raw cmd 0x10 hard-resets the ECU (the same
-    reset as 11 01) but ONLY when g_mode5_gate_cf4 != 0; it then boots back into default 0x81 with
-    the EEPROM-shadowed calib arm intact. With perm 0x03 (no 0x40) and the reset firing before the
-    erase branch, nothing is erased or flashed. The reboot pre-empts the reply, so the frame is sent
-    fire-and-forget, then we sleep RESET_BOOT_S. Call immediately after arm_calib_write."""
-    tracer = getattr(cable, "tracer", None)
-    _mode5_open(cable)                                       # re-attach to the live 0x84 mode5 session
-    gate = _mode5_word(cable, 0x40000cf4) >> 24              # g_mode5_gate_cf4: reset fires only if != 0
-    if not gate:
-        cable.close_can()
-        raise UdsError("raw 0x10 reset unavailable: g_mode5_gate_cf4=0 (mode5 not active) - "
-                       "cannot leave session 0x84")
-    cable.write(MODE5_RESET.ljust(8, b"\x00"))              # cmd 0x10 commit+hard-reset, fire-and-forget
-    cable.close_can()
-    if tracer:
-        tracer.string(f"g_mode5_gate_cf4={gate}; mode5 10 (commit+reboot) -> ECU resetting to 0x81",
-                      TraceLevel.DECODED)
-    time.sleep(RESET_BOOT_S)
-
-
 def _enable_kline(cable, flags, tracer, progress) -> None:
     """Re-code the ECU calibration to enable K-line. The CALLER (_check_kline_enabled / read) has already
     read the live state in NORMAL comms and established that K-line is OFF and mode == 3; this performs the
@@ -772,7 +706,8 @@ def _collect_coding_dump(cable, tracer, progress=None):
         tracer.string(f"coding dump: seed {seed:#010x}; waiting {PHASE2_TIMEOUT_S:.0f}s then dumping 80 KB SRAM",
                       TraceLevel.INFO)
     time.sleep(PHASE2_TIMEOUT_S)                            # phase 2 must expire -> normal comms resumes
-    dump = _can_ram_read(cable, progress)                  # 0..0x14000 (SA + 0x23 loop)
+    dump = read_ram_default(cable, start=0, size=SRAM_WINDOW, progress=progress)       # 0..0x14000 (SA + 0x23 loop)
+    _parse_ram(dump, tracer)
     return seed, dump
 
 
@@ -998,7 +933,6 @@ def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0)
     tracer = getattr(cable, "tracer", None)
     if tracer:
         tracer.string(f"Slow read from: @{start_addr:#08x}, size: {size:#08x}, frames: {size // 5}", TraceLevel.INFO)
-    _mode5_open(cable)
 
     out = bytearray()
     addr = start_addr
@@ -1048,10 +982,9 @@ def _mode5_arm_calib_flag(cable, tracer=None) -> bool:
         if tracer:
             tracer.string(msg, level)
     try:
-        log(f"Checking calibration write is enabled")
         cf6 = _mode5_word(cable, 0x40000cf6) >> 24   # mode5_prog_active_cf6 (byte at 0xcf6)
+        log(f"CALIBRATION ({cf6}): WRITE {'ENABLED' if cf6 else 'DISABLED'}")
         if cf6:
-            log(f"calib-write arm already set: mode5_prog_active_cf6 = {cf6}")
             return True
         region = _mode5_word(cable, 0x40000bfc)   # DAT_40000bfc program-region cursor
         cksum = _mode5_word(cable, 0x40000bf8)    # DAT_40000bf8 expected-checksum word
@@ -1075,20 +1008,7 @@ def _mode5_arm_calib_flag(cable, tracer=None) -> bool:
         return False
 
 
-def arm_calib_write(cable) -> bool:
-    """Set the persistent calib-write arm (mode5_prog_active_cf6) so a calibration-only KWP download
-    to 0x1C0000 is accepted (7F 34 42 fix). Opens its own low-level mode5 raw-frame session - coding
-    unlock on the DIAG channel (0x84-04 + coding SA key_mode0_6round) then the RAW-channel cmd
-    0x01/0x17 handshake - and flips the flag via _mode5_arm_calib_flag. Call before write_calib; the
-    flag is EEPROM-shadowed so it survives this session closing. Returns True if it read back set."""
-    tracer = getattr(cable, "tracer", None)
-    with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
-                         rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
-        _mode5_open(cable)
-        return _mode5_arm_calib_flag(cable, tracer)
-
-
-def _read_flash(cable, progress=None) -> bytes:
+def read_flash(cable, progress=None) -> bytes:
     """Full 2 MB PHYSICAL flash read via the mode5 raw-command channel.
 
     Two stages on ONE continuous channel session:
@@ -1102,9 +1022,47 @@ def _read_flash(cable, progress=None) -> bytes:
     lapses; cmd 0x01 bumps the state to 4 (programming-active) which keeps the gate open for the read."""
     tracer = getattr(cable, "tracer", None)
     with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
-                         rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
+                        rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
+        # we must first handshake to enable memory reads
+        _mode5_open(cable)
+        # permit calibration writes
+        _mode5_arm_calib_flag(cable, tracer)
+
         out = _mode5_read(cable, FLASH_START, FLASH_SIZE, progress)
     return out
+
+
+def read_ram_default(cable, start: int, size: int, progress=None) -> bytes:
+    """
+    Read SRAM in the default session. It is aliased from above 0x40000000 to 0x0
+    Size is 80KB
+    """
+    tracer = getattr(cable, "tracer", None)
+    with can_kwp_sa_sess(cable, None, SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS, tracer,
+                         rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
+        if start + size > READ_LIMIT:
+            raise ValueError(f"0x23 effective bound: addr+len must be < {READ_LIMIT + 1:#x} "
+                             f"(got {start:#x}+{size:#x}); SRAM is aliased at 0x0..0x14000")
+        out = bytearray()
+        addr, end = start, start + size
+        last_tp = time.monotonic()
+        while addr < end:
+            n = min(READ_CHUNK, end - addr)
+            out += uds.read_memory_by_address(addr, n)        # 23 <addr:3> <len:1> -> 63 <data>
+            addr += n
+            if progress:
+                progress(addr - start, size)
+            if time.monotonic() - last_tp > TP_KEEPALIVE:
+                uds.tester_present()                          # keepalive on long reads
+                last_tp = time.monotonic()
+        return bytes(out)
+
+
+def check_calib_writable(cable):
+    tracer = getattr(cable, "tracer", None)
+    cf6 = read_ram_default(cable, 0xcf6, 1)[0]    # mode5_prog_active_cf6 (byte at 0xcf6)
+    if tracer:
+        tracer.string(f"CALIBRATION ({cf6}): WRITE {'ENABLED' if cf6 else 'DISABLED'}", TraceLevel.INFO)
 
 
 def _read_eeprom(cable, progress=None) -> bytes:
@@ -1145,9 +1103,6 @@ def _find_sec_levels(cable):
             except Exception as e:
                 pass
             time.sleep(0.1)
-
-def read(cable, progress=None) -> bytes:
-    return _read_flash(cable, progress)
 
 
 def _read_mode0_keypairs(cable, progress=None) -> bytes:
@@ -1215,7 +1170,7 @@ def _nrc_name(sid: int, resp: bytes) -> str:
 _IMAGE_SIZE  = 0x200000                       # full image / download end 0x1FFFFF (sector boundary)
 _FULL_START  = 0x020000                       # write_full: program + calib (boot sector 0 untouched)
 _CALIB_START = 0x1C0000                       # write_calib: calibration only (0x1C0000..0x200000, 256 KB)
-_PROG_BLOCK  = 0xF0                            # 240 data bytes/0x36 (<=0xFB)
+_PROG_BLOCK  = 0xF0                           # 240 data bytes/0x36 (<=0xFB)
 
 
 def _program_region(uds, image, start, progress=None, *, fix_checksums=False, label="write") -> None:
@@ -1307,6 +1262,8 @@ def write_full(cable, image=None, progress=None) -> None:
     written by this path - only the map/global sums that live in the calibration region are.
     Session: 0x85 + level-1 SA."""
     tracer = getattr(cable, "tracer", None)
+    check_calib_writable(cable)
+
     session, sa_level, alg, seed_len = ([0x85], SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS)
     with can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
                          rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
@@ -1324,6 +1281,8 @@ def write_calib(cable, image=None, progress=None) -> None:
     arm_calib_write + power-cycle already set it - it does NOT arm here. If 0x34 NAKs 7F 34 42, the
     arm was lost: run arm_calib_write once, power-cycle, then retry. See _program_region."""
     tracer = getattr(cable, "tracer", None)
+    check_calib_writable(cable)
+
     # Assumes the persistent calib arm (mode5_prog_active_cf6, EEPROM-shadowed) is already set from a
     # prior arm_calib_write + power-cycle, so this goes straight to the 0x85 download - no 0x84 entry.
     # If 0x34 NAKs 7F 34 42, the arm was lost: run arm_calib_write once, power-cycle, then retry.
@@ -1515,6 +1474,6 @@ DRIVER = EcuDriver(
     applications=[
         Application("Suzuki", "Swift", "1.3 JTDM (DDiS)"),
     ],
-    read=read, write=write_calib, identify=identify,   # write_calib = calib-only 0x1C0000..;
+    read=read_flash, write=write_calib, identify=identify,   # write_calib = calib-only 0x1C0000..;
                                                        # write_full = full 0x020000.. restore
 )
