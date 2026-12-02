@@ -48,6 +48,9 @@ OFF_GLOBAL = 0x0E
 SECTOR0_CKSUM = 0x1FFFC    # sector-0 checksum (fixed offset, NOT marker-relative)
 SECTOR0_END = 0x20000
 
+PROG_ANCHOR = 0x1FFFFC     # program-health anchor verified by the ECU flash-finalize
+                           # (prog_phase_worker case 0x12); value derived in fix()
+
 SIZE_2MB = 0x200000
 SIZE_15MB = 0x180000
 
@@ -77,11 +80,17 @@ def _fix8(buf, off: int, start: int, end: int) -> int:
     return 0
 
 
-def fix(image: bytearray) -> tuple[int, int]:
+def fix(image: bytearray, prog_start: int | None = None) -> tuple[int, int]:
     """Fix the MJD8 flash checksums in `image` (a mutable bytearray) IN PLACE, exactly
     as F011.dll's MM8_FixChecksums does. Returns (found, corrected): how many checksums
     were located and how many actually had to be changed. corrected == 0 means the image
     was already checksum-correct (e.g. an untouched read-back).
+
+    `prog_start`, when given, is the KWP flash-download start address (d34) - write_full
+    0x020000, write_calib 0x1C0000 - and writes the program-health anchor at PROG_ANCHOR so
+    the ECU's KWP finalize (prog_phase_worker case 0x12, d42==d44) passes. Computed LAST, so
+    it covers the corrected image. Left None (the default) for the boot-loader write path
+    (F011.dll Boot_WriteFlash_3D), which streams raw bytes and never writes 0x1FFFFC.
 
     Raises NotImplementedError for a 1.5 MB (0x180000) image: that variant's descriptor
     arithmetic in the DLL is not yet hardware-validated, and writing a wrong checksum can
@@ -134,5 +143,17 @@ def fix(image: bytearray) -> tuple[int, int]:
     # --- global 8-bit sum over the whole image, stored at marker+0x0E ---
     corrected += _fix8(buf, base + OFF_GLOBAL, 0, size)
     found += 1
+
+    # --- program-health anchor at PROG_ANCHOR ---
+    # The CAN (KWP 34/36/37) finalize sums [prog_start .. 0x1FFFFF] INCLUSIVE (gate ctx+0x154
+    # forced to 0xF1 on CAN), so the stored value + its one's-complement are themselves in the
+    # sum. Those 4 tail bytes contribute 0x1FE, so the self-consistent value is
+    # sum8(prog_start .. anchor) + 0x1FE, stored as value + one's-complement.
+    if prog_start is not None:
+        anchor = (sum8(buf, prog_start, PROG_ANCHOR) + 0x1FE) & 0xFFFF
+        if be16(buf, PROG_ANCHOR) != anchor:
+            set_check16(buf, PROG_ANCHOR, anchor)
+            corrected += 1
+        found += 1
 
     return (found, corrected)

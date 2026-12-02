@@ -67,7 +67,7 @@ from .base import Application, EcuDriver
 # Protocol library (cable-agnostic): the driver is a thin "list of protocol steps" over the
 # standard UDS/KWP services in protocol.uds (SecurityAccess, ReadMemoryByAddress, ident, 3E).
 from ...protocol import transport as tp
-from ...protocol.uds import UdsClient
+from ...protocol.uds import UdsClient, UdsError
 from ...protocol.kwp import KwpClient               # KWP2000-over-K-line client (read() flash path)
 from ...diagnostics import did, dtc, suzuki
 from ...programming.marelli import key_8ds_2byte     # 8DS 2-byte SecurityAccess key (firmware @0x4788)
@@ -535,9 +535,13 @@ def can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
             frame = bytearray([0x10])
             frame.extend(session)
             resp = uds.request(frame)                   # enter session 0x85 (gates 11 in mode 3)
-            if tracer and (not resp or resp[0] != 0x50):
-                tracer.string(f"10 85 (enter session 0x85) -> {resp.hex() if resp else '(none)'} - 11 reset needs "
-                        f"session 0x85 in mode 3", TraceLevel.DECODED)
+            if not resp or resp[0] != 0x50:
+                sess = session[0] if session else 0
+                # Abort: proceeding to SecurityAccess from the wrong session wedges the mode-5 channel.
+                if tracer:
+                    tracer.string(f"10 {sess:02X} (enter session) -> {resp.hex() if resp else '(none)'} - aborting, "
+                            f"ECU not in session 0x{sess:02X}", TraceLevel.DECODED)
+                raise UdsError(f"session 0x{sess:02X} rejected: {resp.hex() if resp else '(no response)'}")
         uds.security_access(sa_level, alg, seed_len)                 # 0x23 reads + 0x11 reset are SA-gated
         yield uds
     finally:
@@ -557,6 +561,32 @@ def can_open_raw(cable, rx_id, tx_id):
         yield uds
     finally:
         pass
+
+
+def default_session_81(cable) -> None:
+    """Return the ECU to the default session 0x81 via the programming channel's commit-and-reboot
+    command (raw mode5 cmd 0x10), then wait out the reboot.
+
+    arm_calib_write leaves the ECU stuck in session 0x84 with its mode5 coding session still live
+    (g_coding_unlock_state=4), so this re-attaches to that session rather than re-entering KWP:
+    a fresh 10 84 NAKs 7F 10 80 (SID 0x10 needs 0x81). Raw cmd 0x10 hard-resets the ECU (the same
+    reset as 11 01) but ONLY when g_mode5_gate_cf4 != 0; it then boots back into default 0x81 with
+    the EEPROM-shadowed calib arm intact. With perm 0x03 (no 0x40) and the reset firing before the
+    erase branch, nothing is erased or flashed. The reboot pre-empts the reply, so the frame is sent
+    fire-and-forget, then we sleep RESET_BOOT_S. Call immediately after arm_calib_write."""
+    tracer = getattr(cable, "tracer", None)
+    _mode5_open(cable)                                       # re-attach to the live 0x84 mode5 session
+    gate = _mode5_word(cable, 0x40000cf4) >> 24              # g_mode5_gate_cf4: reset fires only if != 0
+    if not gate:
+        cable.close_can()
+        raise UdsError("raw 0x10 reset unavailable: g_mode5_gate_cf4=0 (mode5 not active) - "
+                       "cannot leave session 0x84")
+    cable.write(MODE5_RESET.ljust(8, b"\x00"))              # cmd 0x10 commit+hard-reset, fire-and-forget
+    cable.close_can()
+    if tracer:
+        tracer.string(f"g_mode5_gate_cf4={gate}; mode5 10 (commit+reboot) -> ECU resetting to 0x81",
+                      TraceLevel.DECODED)
+    time.sleep(RESET_BOOT_S)
 
 
 def _enable_kline(cable, flags, tracer, progress) -> None:
@@ -934,6 +964,7 @@ READ_RSP_ID  = 0x628        # ECU -> tester: the PAIRED channel @0x411c4 (id 0x6
 #  dropped raw frame desyncing the stream, at the cost of re-sending the address each 5-byte read.)
 MODE5_CONNECT  = bytes([0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0])   # id 0x0000 wildcard
 MODE5_PERM_RW  = bytes([0x17, 0x00, 0x77, 0x77, 0, 0, 0, 0])   # id 0x7777 -> perm_flags 0x03
+MODE5_RESET    = bytes([0x10, 0x00, 0x00, 0x00, 0, 0, 0, 0])   # commit+hard-reset -> reboot to session 0x81
 MODE5_RESP_OK  = 0xFF           # resp[0]
 MODE5_MAX_DATA = 5              # data bytes per response frame ([FF][status][tag] + 5)
 
@@ -1208,7 +1239,7 @@ def _program_region(uds, image, start, progress=None, *, fix_checksums=False, la
     tracer = getattr(uds.cable, "tracer", None)
 
     if fix_checksums:
-        found, corrected = checksum.fix(image)                     # checksum/python/marelli_8
+        found, corrected = checksum.fix(image, prog_start=start)   # checksum/python/marelli_8
         if not found:
             raise RuntimeError(f"{label}(): image has no MM8 checksum marker (AA 55 CC 33) - not a "
                                f"valid MJD8 calibration; refusing to write")
@@ -1249,14 +1280,13 @@ def _program_region(uds, image, start, progress=None, *, fix_checksums=False, la
     # validates here (no program on the failure path).
     resp = uds.request_transfer_exit()
     if resp and resp[0] == 0x77:
-        final = "0x37 -> 77: finalised/validated OK"
+        final = "finalised/validated OK"
     elif resp and len(resp) >= 3 and resp[0] == 0x7F and resp[1] == 0x37 and resp[2] == 0x77:
         # 7F 37 77 = exit compat check (dl_exit_compat_check: new calib ID @0x1D004A vs live RAM
-        # baseline cb4+0x33) failed - EXPECTED when the ECU booted on erased/old calib (stale
-        # baseline). Flash IS written; a reboot reloads the good calib and the check passes.
-        final = ("0x37 -> 7F 37 77: all blocks programmed, exit calib-ID check failed vs a STALE "
-                 "RAM baseline (ECU booted on erased/old calib). Flash IS written - REBOOT and "
-                 "read-back to confirm; do NOT re-run blindly.")
+        # baseline cb4+0x33) failed - EXPECTED when the ECU booted on erased/old calib. Flash IS
+        # written; a reboot reloads the good calib and the check passes.
+        final = ("all blocks programmed, final checksum invalid. Flash IS written - REBOOT "
+                 "and read-back to confirm; do NOT re-run blindly.")
     else:
         raise RuntimeError(f"{label}: RequestTransferExit failed after all blocks programmed: "
                            f"{_nrc_name(0x37, resp)} - flash is written; reboot + read-back first")
@@ -1289,12 +1319,14 @@ def write_calib(cable, image=None, progress=None) -> None:
     write can't reach the program and the ECU always stays reprogrammable. Auto-fixes the MM8
     calibration checksums first (marelli_8), so an EDITED calibration gets valid checksums.
 
-    First calls arm_calib_write to set the persistent mode5_prog_active_cf6 flag (in its own 0x84-04
-    coding/mode5 session), then programs over a normal 0x85 + level-1 SA session: the standard
-    kwp_sid_34 NAKs 0x1C0000 with 7F 34 42 unless mode5_prog_active_cf6!=0, and the arm satisfies it.
-    EXPERIMENTAL - bench-test and read-back to confirm; if 0x34 NAKs, send the log. See _program_region."""
+    Programs over a normal 0x85 + level-1 SA session only. The standard kwp_sid_34 NAKs 0x1C0000
+    with 7F 34 42 unless the persistent mode5_prog_active_cf6 flag is set, so this ASSUMES a prior
+    arm_calib_write + power-cycle already set it - it does NOT arm here. If 0x34 NAKs 7F 34 42, the
+    arm was lost: run arm_calib_write once, power-cycle, then retry. See _program_region."""
     tracer = getattr(cable, "tracer", None)
-    arm_calib_write(cable)   # set persistent mode5_prog_active_cf6 first, in its own coding session
+    # Assumes the persistent calib arm (mode5_prog_active_cf6, EEPROM-shadowed) is already set from a
+    # prior arm_calib_write + power-cycle, so this goes straight to the 0x85 download - no 0x84 entry.
+    # If 0x34 NAKs 7F 34 42, the arm was lost: run arm_calib_write once, power-cycle, then retry.
     session, sa_level, alg, seed_len = ([0x85], SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS)
     with can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
                          rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
