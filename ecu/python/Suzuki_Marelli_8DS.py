@@ -950,6 +950,15 @@ def _mode5_cmd(cable, frame: bytes, tracer=None):
     return bytes(reply)
 
 
+def _mode5_open(cable):
+    """Switch the cable to the RAW programming channel and run the cmd 0x01 (session) / 0x17 (perm)
+    handshake. The coding unlock must already be in effect (caller did session 0x84 + SA 0x62/0x63).
+    After this, cmd 0x0F/0x20 frames (_mode5_word, _mode5_arm_calib_flag) work."""
+    cable.open_can(BAUD, tp.RAW, PROG_RX, PROG_TX, delay=0, cf_separation=0)
+    _mode5_cmd(cable, MODE5_CONNECT)        # open mode5 cmd session (sets DAT_40000008 bit 0x20)
+    _mode5_cmd(cable, MODE5_PERM_RW)        # perm_flags = 0x03 (read+write)
+
+
 def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0) -> bytes:
     """Stream a physical-memory read over the mode5 raw-command channel. The coding unlock must
     already be in effect (caller did session 0x84 + SA 0x62/0x63). Opens the RAW programming
@@ -958,9 +967,7 @@ def _mode5_read(cable, start_addr: int, size: int, progress=None, bank: int = 0)
     tracer = getattr(cable, "tracer", None)
     if tracer:
         tracer.string(f"Slow read from: @{start_addr:#08x}, size: {size:#08x}, frames: {size // 5}", TraceLevel.INFO)
-    cable.open_can(BAUD, tp.RAW, PROG_RX, PROG_TX, delay=0, cf_separation=0)
-    _mode5_cmd(cable, MODE5_CONNECT)        # open mode5 cmd session (sets DAT_40000008 bit 0x20)
-    _mode5_cmd(cable, MODE5_PERM_RW)        # perm_flags = 0x03 (read+write)
+    _mode5_open(cable)
 
     out = bytearray()
     addr = start_addr
@@ -1037,6 +1044,19 @@ def _mode5_arm_calib_flag(cable, tracer=None) -> bool:
         return False
 
 
+def arm_calib_write(cable) -> bool:
+    """Set the persistent calib-write arm (mode5_prog_active_cf6) so a calibration-only KWP download
+    to 0x1C0000 is accepted (7F 34 42 fix). Opens its own low-level mode5 raw-frame session - coding
+    unlock on the DIAG channel (0x84-04 + coding SA key_mode0_6round) then the RAW-channel cmd
+    0x01/0x17 handshake - and flips the flag via _mode5_arm_calib_flag. Call before write_calib; the
+    flag is EEPROM-shadowed so it survives this session closing. Returns True if it read back set."""
+    tracer = getattr(cable, "tracer", None)
+    with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
+                         rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
+        _mode5_open(cable)
+        return _mode5_arm_calib_flag(cable, tracer)
+
+
 def _read_flash(cable, progress=None) -> bytes:
     """Full 2 MB PHYSICAL flash read via the mode5 raw-command channel.
 
@@ -1053,9 +1073,6 @@ def _read_flash(cable, progress=None) -> bytes:
     with can_kwp_sa_sess(cable, [0x84, 0x04], 0x62, key_mode0_6round, 4, tracer,
                          rx_id=DIAG_RX, tx_id=DIAG_TX, fc_stmin=0):
         out = _mode5_read(cable, FLASH_START, FLASH_SIZE, progress)
-        # Still inside the coding session on the open RAW channel: flip the persistent
-        # calib-write arm so a later fast KWP download to 0x1C0000 is accepted (7F 34 42 fix).
-        _mode5_arm_calib_flag(cable, tracer)
     return out
 
 
@@ -1272,11 +1289,12 @@ def write_calib(cable, image=None, progress=None) -> None:
     write can't reach the program and the ECU always stays reprogrammable. Auto-fixes the MM8
     calibration checksums first (marelli_8), so an EDITED calibration gets valid checksums.
 
-    Runs in the MODE5/coding session (0x84-04 + coding SA key_mode0_6round): this
-    activates the mode5 dispatch table so the 0x34 routes to mode5_kwp_sid_34, which has NO 0x1C0000
-    address gate (the standard kwp_sid_34 NAKs 0x1C0000 with 7F 34 42 unless mode5_prog_active_cf6!=0).
+    First calls arm_calib_write to set the persistent mode5_prog_active_cf6 flag (in its own 0x84-04
+    coding/mode5 session), then programs over a normal 0x85 + level-1 SA session: the standard
+    kwp_sid_34 NAKs 0x1C0000 with 7F 34 42 unless mode5_prog_active_cf6!=0, and the arm satisfies it.
     EXPERIMENTAL - bench-test and read-back to confirm; if 0x34 NAKs, send the log. See _program_region."""
     tracer = getattr(cable, "tracer", None)
+    arm_calib_write(cable)   # set persistent mode5_prog_active_cf6 first, in its own coding session
     session, sa_level, alg, seed_len = ([0x85], SEC_LEVEL_1, key_8ds_2byte, SEED_LEN_8DS)
     with can_kwp_sa_sess(cable, session, sa_level, alg, seed_len, tracer,
                          rx_id=DIAG_RX, tx_id=DIAG_TX) as uds:
