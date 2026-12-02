@@ -35,8 +35,9 @@ service scan tool talking to THIS 8DS on the car.
 
  * DTCs (service 18 00 FF00 -> 58 <count> + 3-byte records): 12 stored. The two codes we
    added to suzuki_codes.txt are CONFIRMED PRESENT on this ECU: P1642 and P1645, both
-   status 0x60 (pending, MIL off). Others incl. P0409/P0190/P0120/P0220/P2081 (0xE0, MIL
-   on) and P0504 (0x60). Status bytes 0xE0/0x60 decode cleanly against dtc._STATUS_BITS.
+   status 0x60 (present at time of request, MIL off). Others incl. P0409/P0190/P0120/
+   P0220/P2081 (0xE0, present, MIL on) and P0504 (0x60). Status is the ISO 14230-3 field
+   layout (dtc.decode_status kwp=True), not the UDS bitfield.
    This verifies the CODES exist (a bus sniff carries no text, so the descriptions came
    separately): P1642/P1645 are the Suzuki immobilizer-comms codes, now set + verified in
    suzuki_codes.txt. The P0* codes seen are standard SAE, already in the generic DB.
@@ -1319,7 +1320,7 @@ def identify(cable, make=None) -> dict:
         # program while fault codes are stored). This ECU is KWP2000: read via service
         # 0x18 (not UDS 0x19 02), clear via 0x14 with a 2-byte group - see
         # dtc.read_and_clear_kwp. Each code goes in the Name column, its description
-        # (from ecu/DtcCodes) in the Value column.
+        # (from diagnostics/DtcCodes) in the Value column.
         codes, cleared = dtc.read_and_clear_kwp(uds)
         if codes:
             fields.append(("DTCs", f"{len(codes)} found"
@@ -1328,7 +1329,7 @@ def identify(cable, make=None) -> dict:
             for code, status in codes:
                 if tracer:                      # full statusOfDTC decode -> Trace (Decoded)
                     tracer.string(f"{code} status {status:#04x}: "
-                                  f"{', '.join(dtc.decode_status(status)) or '(no flags set)'}",
+                                  f"{', '.join(dtc.decode_status(status, kwp=True))}",
                                   TraceLevel.DECODED)
                 fields.append((code, dtc.status_value(status, dtc.describe(code, make))))
         else:

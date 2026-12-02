@@ -8,7 +8,7 @@ REM Drives\Ap*.Drv -> openmpps\cable\dll
 REM Drives\* -> openmpps\ecu\dll
 REM Database\* -> openmpps
 REM Overwrite any existing files automatically
-REM Also clone the Wal33D dtc-database (GitHub, MIT) into ecu\DtcCodes\dtc-database
+REM Also clone the Wal33D dtc-database (GitHub, MIT) into diagnostics\DtcCodes\dtc-database
 REM for generic/manufacturer DTC descriptions (the Python drivers read its text files).
 
 REM Re-launch ourselves once with stderr silenced, so benign Windows "Access is
@@ -84,8 +84,8 @@ echo Unpacking database          ->  openmpps
 REM DTC description files. The drivers look for <folder of Mpps.exe>\DtcCodes\*.ini
 REM (Generic.ini, DDE5.ini); the loader copies these next to our Mpps.exe at run time.
 echo.
-echo Copying DTC descriptions    ->  ecu\DtcCodes
-set "D_DTC=%ROOT%\ecu\DtcCodes"
+echo Copying DTC descriptions    ->  diagnostics\DtcCodes
+set "D_DTC=%ROOT%\diagnostics\DtcCodes"
 if exist "%SRC%\DtcCodes\" (
     if not exist "%D_DTC%" md "%D_DTC%"
     copy /y "%SRC%\DtcCodes\*.ini" "%D_DTC%\" >nul && echo   done.
@@ -94,16 +94,16 @@ if exist "%SRC%\DtcCodes\" (
 )
 
 REM DTC code descriptions from the Wal33D dtc-database (MIT), pinned as a git submodule
-REM at ecu\DtcCodes\dtc-database (see .gitmodules). A plain 'git clone' of openmpps leaves
+REM at diagnostics\DtcCodes\dtc-database (see .gitmodules). A plain 'git clone' of openmpps leaves
 REM it empty, so initialise/update it here; the Python drivers use its client + SQLite db.
 REM Optional: skipped with a warning if git is missing (DTCs then show without descriptions).
 echo.
-echo Updating DTC code submodule -^>  ecu\DtcCodes\dtc-database
+echo Updating DTC code submodule -^>  diagnostics\DtcCodes\dtc-database
 where git >nul 2>&1
 if errorlevel 1 (
     echo WARNING: 'git' not on PATH - skipping DTC database submodule ^(DTC descriptions^).
 ) else (
-    git -C "%ROOT%" submodule update --init --recursive ecu/DtcCodes/dtc-database && echo   done. || echo WARNING: DTC database submodule init failed ^(network/git error^) - DTCs will show without descriptions.
+    git -C "%ROOT%" submodule update --init --recursive diagnostics/DtcCodes/dtc-database && echo   done. || echo WARNING: DTC database submodule init failed ^(network/git error^) - DTCs will show without descriptions.
 )
 
 REM Which UI options each ECU driver really uses (static scan of the unpacked

@@ -34,13 +34,13 @@ from ..protocol.uds import UdsError
 _CATEGORY = "PCBU"            # top 2 bits of the first DTC byte -> letter
 
 # DTC descriptions come from the Wal33D dtc-database (git submodule at
-# ecu/DtcCodes/dtc-database, MIT). We use ITS Python client (python/dtc_database.py, which
-# reads the bundled SQLite db) rather than parsing the data ourselves. The client is not
-# an installed package, so load it by file path, once. If the submodule has not been
+# diagnostics/DtcCodes/dtc-database, MIT). We use ITS Python client (python/dtc_database.py,
+# which reads the bundled SQLite db) rather than parsing the data ourselves. The client is
+# not an installed package, so load it by file path, once. If the submodule has not been
 # initialised ('git submodule update --init', run by Setup.bat), lookups just return ''.
 _CLIENT_PY = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),      # openmpps/
-    "ecu", "DtcCodes", "dtc-database", "python", "dtc_database.py")
+    os.path.dirname(os.path.abspath(__file__)),                       # openmpps/diagnostics/
+    "DtcCodes", "dtc-database", "python", "dtc_database.py")
 _client_class = None                     # cached DTCDatabase class, False if unavailable
 _client_lock = threading.Lock()
 
@@ -98,11 +98,10 @@ def describe(code: str, manufacturer: str | None = None) -> str:
             pass
 
 
-# statusOfDTC decode. The 8-bit status byte is the UDS (ISO 14229) bitfield below.
-# KWP2000 (service 0x18) is looser and sometimes manufacturer-specific, but these ECUs'
-# bytes decode plausibly against it (e.g. 0xE0 = the two 'since clear' bits + MIL), so we
-# use the UDS names for both the UDS (F011) and KWP (Suzuki) paths - a KWP ECU's bits are
-# best confirmed against the vehicle's own tool. The O006/F011 DLLs never decoded the byte.
+# statusOfDTC decode. UDS (ISO 14229, service 0x19) uses the independent bit flags in
+# _STATUS_BITS; KWP2000 (ISO 14230-3, service 0x18) packs fields instead - see
+# _decode_status_kwp. The MIL bit (0x80) is common to both. The O006/F011 DLLs never
+# decoded the byte.
 _STATUS_BITS = (
     (0x01, "testFailed"),
     (0x02, "testFailedThisOperationCycle"),
@@ -113,11 +112,33 @@ _STATUS_BITS = (
     (0x40, "testNotCompletedThisOperationCycle"),
     (0x80, "warningIndicatorRequested"),     # MIL / warning lamp requested
 )
-MIL = 0x80                                   # warningIndicatorRequested bit
+MIL = 0x80                                   # warningIndicatorRequested bit (UDS and KWP)
+
+# KWP2000 statusOfDTC: bit 7 warningLamp, bits 6-5 storageState, bit 4 readinessFlag,
+# bits 3-0 fault symptom.
+_KWP_STORAGE_STATE = (
+    "noDTCDetected",                         # 00
+    "storedNotPresent",                      # 01: stored, not present at time of request
+    "maturingIntermittent",                  # 10
+    "presentAtTimeOfRequest",                # 11
+)
 
 
-def decode_status(status: int) -> list[str]:
-    "The set statusOfDTC bits as ISO 14229 names, low bit first (for the trace)."
+def _decode_status_kwp(status: int) -> list[str]:
+    out = [_KWP_STORAGE_STATE[(status >> 5) & 3]]
+    out.append("testNotComplete" if status & 0x10 else "testComplete")
+    if status & 0x0F:
+        out.append(f"symptom 0x{status & 0x0F:X}")
+    if status & MIL:
+        out.append("warningLampOn")
+    return out
+
+
+def decode_status(status: int, kwp: bool = False) -> list[str]:
+    """The statusOfDTC as names, for the trace: ISO 14229 bit names (low bit first), or
+    the ISO 14230-3 fields when kwp=True (byte from KWP2000 service 0x18)."""
+    if kwp:
+        return _decode_status_kwp(status)
     return [name for mask, name in _STATUS_BITS if status & mask]
 
 

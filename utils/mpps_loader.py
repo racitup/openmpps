@@ -91,7 +91,7 @@ def ensure_mpps_host() -> None:
 
 
 DTC_SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                           "ecu", "DtcCodes")
+                           "diagnostics", "DtcCodes")
 
 
 def ensure_dtc_codes() -> None:
@@ -102,7 +102,7 @@ def ensure_dtc_codes() -> None:
     and later looks codes up with GetPrivateProfileString("Codes", "P0190", ...).
     Our host EXE is the Mpps.exe copy of Python, so the files must sit in the
     Python install folder; without them DTCs print with empty descriptions. Copies
-    ecu/DtcCodes/*.ini (from Setup.bat) there when missing or out of date.
+    diagnostics/DtcCodes/*.ini (from Setup.bat) there when missing or out of date.
     Best effort: a failure only loses the descriptions."""
     if not os.path.isdir(DTC_SRC_DIR):
         return
