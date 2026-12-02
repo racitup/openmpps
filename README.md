@@ -77,7 +77,7 @@ Some UI tips:
 ### OpenMPPS Python
 
 | Driver Name | Identify | Full Read | Calibration Write | Notes |
-|---|---|---|---|
+|---|---|---|---|---|
 | F011 | :white_check_mark: Yes | :white_check_mark: Yes | :white_check_mark: Yes | Reimplementation of MPPS driver |
 | Suzuki_Marelli_8DS | :white_check_mark: Yes | :white_check_mark: Yes | :white_check_mark: Yes | Read sets a persistent flag to enable calibration writes - do read first! |
 
