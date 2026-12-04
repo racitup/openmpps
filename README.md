@@ -59,6 +59,15 @@ This software is currently tied to Windows 32bit due to the dll required for the
 4. `Install.bat` - moves the clone to Program Files and installs a desktop shortcut
 5. `Setup.bat` - to unpack existing MPPS installation DLLs into openmpps
 
+You can specify a path to Setup.bat if there's a specific MPPS install you want to import, e.g. `C:\MPPS_V22`
+
+## MPPS Version Compatibility
+
+| Version | DLL Extraction Supported | Cable Supported | Notes |
+|---|---|---|---|
+| V18 | :white_check_mark: Yes | :white_check_mark: Yes | Original tested version |
+| V22 | :x: No | :x: No | Extraction work in-progress |
+
 ## Usage
 
 Run `OpenMPPS.bat`

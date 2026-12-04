@@ -48,8 +48,18 @@ REM upx is needed to unpack the Check*.dll checksum modules; warn but continue.
 where upx >nul 2>&1 || echo WARNING: 'upx' not on PATH - checksum modules will not unpack ^(winget install -e --id UPX.UPX^).
 
 REM --- Find the MPPS V18 installation (first match wins) ---
+REM A path given on the command line bypasses the search; its folder name must start with MPPS.
 set "SRC="
-call :findmpps
+if not "%~1"=="" (
+    set "SRC=%~f1"
+    if "!SRC:~-1!"=="\" set "SRC=!SRC:~0,-1!"
+    for %%A in ("!SRC!") do set "LEAF=%%~nxA"
+    if /i not "!LEAF:~0,4!"=="MPPS" (
+        echo ERROR: "%~1" is not an MPPS* folder ^(the folder name must start with MPPS^).
+        exit /b 1
+    )
+)
+if not defined SRC call :findmpps
 if not defined SRC (
     echo ERROR: No MPPS installation found.
     echo        Looked for an MPPS* folder containing Mpps.exe and Check\ Drives\ Database\
