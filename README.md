@@ -1,6 +1,6 @@
 [![](https://img.shields.io/static/v1?label=Sponsor&message=%E2%9D%A4&logo=GitHub&color=%23fe8e86)](https://github.com/sponsors/racitup)
 
-# OpenMPPS - The python Vehicle ECU Programming Framework
+# OpenMPPS - The python Vehicle ECU Programming & Diagnostics Framework
 
 A framework that lets you use and build upon your existing MPPS tool.
 
@@ -12,7 +12,6 @@ A framework that lets you use and build upon your existing MPPS tool.
 - CAN/KLine tracing and decoding
 - Supports UDS, ISTO-TP, VW TP 2.0 and KWP2000
 - File checksums
-- Supports V18 and V22 style MPPS cables
 - Read/Clear DTCs
 - Read DIDs
 
@@ -42,6 +41,7 @@ Use this software and the files distributed at your own risk.
 - I/O Control
 - Live Data Graphing
 
+
 ## Requirements
 
 - An MPPS license and cable (V18-style cable recommended)
@@ -51,7 +51,7 @@ Use this software and the files distributed at your own risk.
 - [git](https://git-scm.com/install/windows)
 - [zig](https://ziglang.org) (only for compiling a new cable dll)
 
-This software is currently tied to Windows 32bit due to the dll required for the MPPS cable.
+This software is currently tied to Windows & python 32bit due to the dll required for the MPPS cable.
 
 
 ## Installation
@@ -62,7 +62,7 @@ This software is currently tied to Windows 32bit due to the dll required for the
 4. `Install.bat` - moves the clone to Program Files and installs a desktop shortcut
 5. `Setup.bat` - to unpack existing MPPS installation DLLs into openmpps
 
-You can specify a path to Setup.bat if there's a specific MPPS install you want to import, e.g. `C:\MPPS_V22`
+You can specify a path to Setup.bat if there's a specific MPPS install you want to import, e.g. `C:\MPPS_V22` (V22 currently non-functional)
 
 
 ## MPPS Version Compatibility
@@ -70,14 +70,13 @@ You can specify a path to Setup.bat if there's a specific MPPS install you want 
 | Version | DLL Extraction Supported | Cable Supported | Notes |
 |---|---|---|---|
 | V18 | :white_check_mark: Yes | :white_check_mark: Yes | Original tested version |
-| V22 | :x: No | :x: No | Extraction work in-progress |
+| V22 | :x: No | :x: No | Work in-progress |
 
 
 ### Interesting Findings
 
-The makers of MPPS really went to great lengths to make Reverse Engineering hard. Both V18 and V22 are obfuscated
-with Obsidium which unpacks the MPPS executable, stores the decryption keys and detects most attempts to breakpoint
-and debug the executable. The dll unpack and loaders are also custom.
+MPPS V18 and V22 are obfuscated with Obsidium which unpacks the MPPS executable, stores the decryption keys and
+detects most attempts to breakpoint and debug the executable. The dll unpack and loaders are also custom.
 
 The Drv and ini files first need to be RC4 decrypted, then decompressed before being loaded into the executable.
 The Check dlls are just UPX compressed (in V18 anyway) but appear to be legacy code. Most checksum correction is
@@ -97,9 +96,9 @@ MPPS is mainly just a GUI wrapper to load the correct dlls according to the Data
 ### Motivation
 
 I purchased MPPS V18 to be able to tune a Suzuki Swift engine ECU: Marelli MJD 8DS on a Fiat multijet 1.3 diesel engine.
-It turned out that this ECU was not supported, but a Fiat Marelli 8F3 and 8DF was with the same hardware and pinout.
+It turned out that this ECU was not supported, but a Fiat Marelli 8F3 and 8DF was supported and had the same hardware and pinout.
 So with the logic "it must be pretty similar to the 8DF or 8F3, surely?" and the infamous thought: "how hard can it be?"
-I set about adding 8DS support to MPPS.
+I set about adding 8DS support.
 
 A lot of credit goes to Claude Code, Anthropic, ghidra and Laurie Wired for the mcp server without which this would
 have taken many months, but was knocked over in a matter of weeks. The difficult bit wasn't really reverse-engineering MPPS,
@@ -116,7 +115,7 @@ a purchased original 8DS ECU firmware. Even that wasn't straight-forward, but Cl
 read and write protocols, security algorithms and checksums. This turned out to be easier than finding the correct serial
 console PCB pads on the ECU board!
 
-I also contacted a number of tuning companies to do the necessary work but they couldn't offer what I wanted. I wanted to
+I also contacted a number of tuning companies to do the work but they couldn't offer what I wanted. I wanted to
 retain a copy of the original ECU Firmware to restore it to factory state if necessary. It turns out most tuning companies
 are 'slaves' to a few 'master' tuning centres. For example, most will have a KESS3 slave subscription which allows them to
 read and write to an ECU, but the files are stored encrypted and I believe tied to their hardware. The file is sent to their
@@ -131,12 +130,26 @@ I was looking for given the DTC codes for the feature. ECUs seem to be fairly st
 Think of the codebase as a comprehensive framework which is customised and tuned for each application,
 but all functionality is there. So it means there are various switches, maps and features that can be modified as required.
 
-I was however surprised when doing research on developing tunes and maps that most of it seems to be done by experience and
-trial and error rather than tying changes back to the software. The process appears to be as follows:
+I eventually found I only had to change a single 16bit value to do what was needed, and it worked!
 
-- Identify the map size and data types by knowledge of the manufacturer software and experience
+I was however surprised when doing research on developing tunes and maps that most of it seems to be done by experience and
+trial and error rather than tying changes back to the ECU operating software. The process appears to be as follows:
+
+- Identify the map size and data types by knowledge of the manufacturer software, experience and logged data
 - Look at the axis values and map values and shapes and use educated guesswork for what it relates to
 - Compile a set of maps that relate to your tuning goal with experience of how the ECU manages the engine
+- Change the maps, test and log data to see if it does what you hoped
+
+I now want to do similar work to a Bosch EDC17C49 which apparently is supported by MPPS V22.
+
+
+### Cables
+
+Having looked at online PCB pictures it seems:
+
+1. Unable to determine when the 1st generation ended (Ap01.Drv), presumably all MPPS cables supported KLine and CAN from V1 (any more info, open an issue)
+2. V21 is a slightly modified design of V18, so I would expect them to have very similar features. Apparently 2nd generation (V18 cable uses Ap02.Drv)
+3. V22 is a complete redesign and is called the 3rd generation (also matches the Ap03.Drv numbering)
 
 
 ### Sharing Firmware
@@ -152,7 +165,8 @@ Please make sure you have the copyright for the files you upload!
 ### Sponsored Work
 
 Should you wish to tune your own unsupported car or want certain features added to OpenMPPS as paid work, feel free to
-open an issue here on [GitHub Issues](https://github.com/racitup/openmpps/issues), I'll consider it and hopefully we can figure something out.
+open an issue here on [GitHub Issues](https://github.com/racitup/openmpps/issues) or click the [Sponsor](https://github.com/sponsors/racitup)
+button at the top, I'll consider it and hopefully we can figure something out.
 
 
 ## Usage
