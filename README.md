@@ -16,15 +16,18 @@ A framework that lets you use and build upon your existing MPPS tool.
 - Read/Clear DTCs
 - Read DIDs
 
-### Disclaimer
+### IMPORTANT Disclaimer
 
-This software could erase or otherwise corrupt your vehicle ECU's software.
+This software could erase or otherwise corrupt your vehicle ECU's software causing your vehicle to
+malfunction, be unsafe or become completely unusable. This damage may be irreversible.
 
-The author and wider community bears no liability for any damage caused.
+Changing your vehicle software may also breach laws in your country - please check.
 
-Tuning your vehicle my also breach laws in your country.
+The author and wider community bears no liability for any damage caused or laws breached through
+the use of this software.
 
-Use at your own risk.
+Use this software and the files distributed at your own risk.
+
 
 ### TODO
 
