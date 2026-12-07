@@ -61,12 +61,96 @@ This software is currently tied to Windows 32bit due to the dll required for the
 
 You can specify a path to Setup.bat if there's a specific MPPS install you want to import, e.g. `C:\MPPS_V22`
 
+
 ## MPPS Version Compatibility
 
 | Version | DLL Extraction Supported | Cable Supported | Notes |
 |---|---|---|---|
 | V18 | :white_check_mark: Yes | :white_check_mark: Yes | Original tested version |
 | V22 | :x: No | :x: No | Extraction work in-progress |
+
+
+### Interesting Findings
+
+The makers of MPPS really went to great lengths to make Reverse Engineering hard. Both V18 and V22 are obfuscated
+with Obsidium which unpacks the MPPS executable, stores the decryption keys and detects most attempts to breakpoint
+and debug the executable. The dll unpack and loaders are also custom.
+
+The Drv and ini files first need to be RC4 decrypted, then decompressed before being loaded into the executable.
+The Check dlls are just UPX compressed (in V18 anyway) but appear to be legacy code. Most checksum correction is
+done in the ECU Drvs (in the Drives directory) pre-write. Drv files are Windows dlls that are loaded as necessary.
+
+V18 supported three types of cable using the Ap0x.Drv files. V22 only supports the Ap03 type cable shipped with V22.
+MPPS checks a compatible cable exists and is valid before it will start.
+The decompression in V18 is aPLib aPsafe, in V22 it is zlib 1.2.8 deflate level 9.
+
+MPPS V18 uses the same key for all the RC4 decryption. V22 work is still in progress.
+
+Each Drv dll basically implements the ECU identify(), read() and write() routines by calling through MPPS to the cable.
+Each cable dll implements the same API which covers both CAN and KLine networks.
+MPPS is mainly just a GUI wrapper to load the correct dlls according to the DataBase.ini ECU/dll list.
+
+
+### Motivation
+
+I purchased MPPS V18 to be able to tune a Suzuki Swift engine ECU: Marelli MJD 8DS on a Fiat multijet 1.3 diesel engine.
+It turned out that this ECU was not supported, but a Fiat Marelli 8F3 and 8DF was with the same hardware and pinout.
+So with the logic "it must be pretty similar to the 8DF or 8F3, surely?" and the infamous thought: "how hard can it be?"
+I set about adding 8DS support to MPPS.
+
+A lot of credit goes to Claude Code, Anthropic, ghidra and Laurie Wired for the mcp server without which this would
+have taken many months, but was knocked over in a matter of weeks. The difficult bit wasn't really reverse-engineering MPPS,
+and writing OpenMPPS, it was adding the 8DS support.
+AI works very well with a substantial quantity of input, a large context window and experienced guidance.
+
+It would have been fairly easy to pack an ECU dll for MPPS V18 itself once the protocols were known,
+but I figured the network-level CAN tracing and flexibility of python warranted making the framework.
+Now we have a good basis to develop a full-blown open vehicle network framework.
+
+Although the Marelli 8-series ECUs share a codebase, the network design, diagnostics and programming routines
+appear to be specific to Suzuki and do not match Fiat at all. Therefore adding support meant reverse-engineering
+a purchased original 8DS ECU firmware. Even that wasn't straight-forward, but Claude and I eventually cracked the required
+read and write protocols, security algorithms and checksums. This turned out to be easier than finding the correct serial
+console PCB pads on the ECU board!
+
+I also contacted a number of tuning companies to do the necessary work but they couldn't offer what I wanted. I wanted to
+retain a copy of the original ECU Firmware to restore it to factory state if necessary. It turns out most tuning companies
+are 'slaves' to a few 'master' tuning centres. For example, most will have a KESS3 slave subscription which allows them to
+read and write to an ECU, but the files are stored encrypted and I believe tied to their hardware. The file is sent to their
+'master' partner who will be able to decrypt the ECU firmware, work on it in WinOLS (or similar) to prepare the tune, then
+send it back to be written to your ECU encrypted. Therefore most tuning outlets might have the dyno and tools to log engine
+parameters to inform a tune, but the hard work is generally done elsewhere. The typical fee for an ECU tune file at time of
+writing (December 2026) is £250 (GBP) including the read/write.
+
+Then came the tune. Claude was able to understand the actual engine routines and trace the particular calibration data
+I was looking for given the DTC codes for the feature. ECUs seem to be fairly standardised
+(apparently most have copied Bosch's basic model) but also complex and flexible.
+Think of the codebase as a comprehensive framework which is customised and tuned for each application,
+but all functionality is there. So it means there are various switches, maps and features that can be modified as required.
+
+I was however surprised when doing research on developing tunes and maps that most of it seems to be done by experience and
+trial and error rather than tying changes back to the software. The process appears to be as follows:
+
+- Identify the map size and data types by knowledge of the manufacturer software and experience
+- Look at the axis values and map values and shapes and use educated guesswork for what it relates to
+- Compile a set of maps that relate to your tuning goal with experience of how the ECU manages the engine
+
+
+### Sharing Firmware
+
+I have started another repository for [ECU firmware](https://github.com/racitup/ecu-firmware) for people to share their files.
+From this it should become more and more easy to add python drivers for different ECUs to the framework and share tunes.
+
+Please share your vehicle ECU originals which should be a good resource for people wanting to restore factory operation.
+
+Please make sure you have the copyright for the files you upload!
+
+
+### Sponsored Work
+
+Should you wish to tune your own unsupported car or want certain features added to OpenMPPS as paid work, feel free to
+open an issue here on [GitHub Issues](https://github.com/racitup/openmpps/issues), I'll consider it and hopefully we can figure something out.
+
 
 ## Usage
 
